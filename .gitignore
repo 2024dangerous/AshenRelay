@@ -1,0 +1,30 @@
+# Unreal generated files
+/Binaries/
+/DerivedDataCache/
+/Intermediate/
+/Saved/
+/Plugins/**/Intermediate/
+/Plugins/**/DerivedDataCache/
+
+# IDE generated files
+.vs/
+.idea/
+.vscode/
+*.sln
+*.slnx
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+
+# Local credentials and OS files
+.env
+.env.*
+!.env.example
+.aws/
+Thumbs.db
+.DS_Store
