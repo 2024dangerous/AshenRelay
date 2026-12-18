@@ -34,7 +34,7 @@ D01-03 的说明与遗留：
 - 结果（本次端口 4084）：DS `-server` 监听 4084、`Game class is 'BP_AshenRelayGameMode_C'`；两客户端 `Welcomed by server`；`PostLogin` [(256,0),(257,1)]；服务端 4 次 `PossessedBy` 全 Authority；客户端各 1 次 `AshenRespawn`（NetMode=3 AutonomousProxy HasConnection=1）→ DS 2 次 `ServerAshenRespawn`（NetMode=1 Authority）→ 2 次 `RespawnPlayer`/`PrepareForRespawn` → 2 次 `UnbindAbilitySystem`/新绑定；Pawn 256 `_0`→`_2`、257 `_1`→`_3`，最终 Pawn 在三进程一致；每玩家 ASC 路径在各进程全部 StateDump 中不变、AvatarActor=当前 Pawn、SameASC=1、ASC==PawnASC；服务端 GrantCount=1/AbilityCount=1/BindCount=1，客户端无 GrantStartupAbilities、各 PS BindCount=1；owning client AbilityCount=1，remote simulated proxy AbilityCount=0、Owner=None/Connection=0（预期）；客户端均含 AutonomousProxy 与 SimulatedProxy 日志；无 Fatal/Ensure/Assertion。
 - 回归：改动后重跑 `pie_test_respawn`、`pie_test_pair` 均通过；`/Game/AshenRelay` 依赖 7/7、蓝图 5/5 编译通过。
 - 未验证/遗留：独立 `AshenRelayServer` 可执行文件与打包在源码版引擎/打包环境未验证（Launcher 引擎限制）；D01-02 留的 D03 规则（冷却/生命/临时状态/死亡）仍待做；`GameplayCueNotifyPaths` 未配置；模板资源清理未做。
-- 资源：DS 与两个客户端进程已结束；编辑器已重新打开并停在 L_ProvingGround（无 PIE、无未保存包）。未提交、未推送。
+- 资源：DS 与两个客户端进程已结束；编辑器已重新打开并停在 L_ProvingGround（无 PIE、无未保存包）。D01 交付已提交 `be08ff3`（`feat: complete D01 co-op framework, GAS ownership and DS acceptance`）并推送 `origin/main`（2026-12-18 17:15）。
 - 下一步：D01 行为验收到此满足；在 D02 与 D03 之间由用户选优先级。建议 D03。
 
 ### 2026-12-18 · D01-02 GAS 前置：PlayerState ASC、Character 转发、Mixed 复制、重生重绑与清理入口 · DeepSeek Harness / lead-20261218
