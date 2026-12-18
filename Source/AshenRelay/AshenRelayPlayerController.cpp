@@ -4,9 +4,18 @@
 #include "AshenRelayPlayerController.h"
 #include "EnhancedInputSubsystems.h"
 #include "Engine/LocalPlayer.h"
+#include "Engine/World.h"
+#include "GameFramework/GameStateBase.h"
+#include "TimerManager.h"
 #include "InputMappingContext.h"
 #include "Blueprint/UserWidget.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "AshenRelay.h"
+#include "AshenRelayGameMode.h"
+#include "AshenRelayPlayerState.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerState.h"
 #include "Widgets/Input/SVirtualJoystick.h"
 
 void AAshenRelayPlayerController::BeginPlay()
@@ -30,6 +39,87 @@ void AAshenRelayPlayerController::BeginPlay()
 
 		}
 
+	}
+
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	const AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][BeginPlay] World=%s Controller=%s LocalRole=%s IsLocal=%d PlayerState=%s PlayerId=%d PlayerSlot=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), IsLocalPlayerController() ? 1 : 0,
+		*GetNameSafe(CurrentPlayerState), CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE,
+		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE);
+
+#if !UE_BUILD_SHIPPING
+	if (IsLocalPlayerController() && FParse::Param(FCommandLine::Get(), TEXT("AshenNetProbe")))
+	{
+		// External dedicated-server acceptance automation: a real client process logs its ASC state, requests a
+		// respawn through the normal Server RPC path, and logs again once the new pawn is bound. Only active when
+		// the process is started with -AshenNetProbe; normal play and shipping builds never enter this path.
+		NetProbeStage = 1;
+		NetProbeElapsed = 0.f;
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][NetProbe] Armed World=%s Controller=%s"),
+			*GetPathNameSafe(GetWorld()), *GetNameSafe(this));
+	}
+#endif
+}
+
+void AAshenRelayPlayerController::PlayerTick(float DeltaTime)
+{
+	Super::PlayerTick(DeltaTime);
+
+	if (NetProbeStage == 0)
+	{
+		return;
+	}
+
+	AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+	UWorld* CurrentWorld = GetWorld();
+	const AGameStateBase* CurrentGameState = CurrentWorld ? CurrentWorld->GetGameState<AGameStateBase>() : nullptr;
+
+	if (NetProbeStage == 1)
+	{
+		// Wait until both players exist, this client owns a pawn and its replicated starter ability is present.
+		const bool bReady = RelayPlayerState && GetPawn() && RelayPlayerState->GetAbilitySystemComponent()
+			&& RelayPlayerState->GetGrantedAbilityCount() >= 1
+			&& CurrentGameState && CurrentGameState->PlayerArray.Num() >= 2;
+		if (!bReady)
+		{
+			NetProbeElapsed = 0.f;
+			return;
+		}
+		NetProbeElapsed += DeltaTime;
+		if (NetProbeElapsed < 2.0f)
+		{
+			return;
+		}
+
+		RelayPlayerState->LogAbilitySystemState(TEXT("ClientProbeBeforeRespawn"));
+		NetProbeInitialPawn = GetPawn();
+		NetProbeStage = 2;
+		NetProbeElapsed = 0.f;
+		AshenRespawn();
+		return;
+	}
+
+	if (NetProbeStage == 2)
+	{
+		// Wait until the server-authoritative respawn produced a new pawn and the ASC's Avatar points at it.
+		const bool bNewPawnBound = RelayPlayerState && GetPawn() && GetPawn() != NetProbeInitialPawn.Get()
+			&& RelayPlayerState->GetAbilitySystemAvatarActor() == GetPawn();
+		if (!bNewPawnBound)
+		{
+			NetProbeElapsed = 0.f;
+			return;
+		}
+		NetProbeElapsed += DeltaTime;
+		if (NetProbeElapsed < 1.5f)
+		{
+			return;
+		}
+
+		RelayPlayerState->LogAbilitySystemState(TEXT("ClientProbeAfterRespawn"));
+		NetProbeStage = 3;
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][NetProbe][Complete] World=%s PlayerId=%d Pawn=%s"),
+			*GetPathNameSafe(CurrentWorld), RelayPlayerState->GetPlayerId(), *GetNameSafe(GetPawn()));
 	}
 }
 
@@ -57,6 +147,98 @@ void AAshenRelayPlayerController::SetupInputComponent()
 				}
 			}
 		}
+	}
+}
+
+void AAshenRelayPlayerController::OnPossess(APawn* InPawn)
+{
+	// Super sets the pawn, calls Pawn->PossessedBy (server-side) and sends ClientRestart to the owning client.
+	Super::OnPossess(InPawn);
+
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	const AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][OnPossess] World=%s Controller=%s LocalRole=%s IsLocal=%d PlayerId=%d PlayerSlot=%d Pawn=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), IsLocalPlayerController() ? 1 : 0,
+		CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE,
+		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE,
+		*GetNameSafe(GetPawn()));
+}
+
+void AAshenRelayPlayerController::OnUnPossess()
+{
+	APawn* PreviousPawn = GetPawn();
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	const AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+
+	Super::OnUnPossess();
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][OnUnPossess] World=%s Controller=%s LocalRole=%s IsLocal=%d PlayerId=%d PlayerSlot=%d OldPawn=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), IsLocalPlayerController() ? 1 : 0,
+		CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE,
+		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE,
+		*GetNameSafe(PreviousPawn));
+}
+
+void AAshenRelayPlayerController::AcknowledgePossession(APawn* P)
+{
+	// Runs on the owning client: the local controller now drives P. Super also tells the server it was acknowledged.
+	Super::AcknowledgePossession(P);
+
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	const AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][AcknowledgePossession] World=%s Controller=%s LocalRole=%s IsLocal=%d PlayerId=%d PlayerSlot=%d Pawn=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), IsLocalPlayerController() ? 1 : 0,
+		CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE,
+		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE,
+		*GetNameSafe(P));
+
+	if (AAshenRelayPlayerState* AcknowledgedState = GetPlayerState<AAshenRelayPlayerState>())
+	{
+		AcknowledgedState->LogAbilitySystemState(TEXT("ClientAcknowledge"));
+	}
+}
+
+void AAshenRelayPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	Super::EndPlay(EndPlayReason);
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][EndPlay] World=%s Controller=%s LocalRole=%s IsLocal=%d Reason=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), IsLocalPlayerController() ? 1 : 0,
+		*UEnum::GetValueAsString(EndPlayReason));
+}
+
+void AAshenRelayPlayerController::AshenRespawn()
+{
+	// Development helper. On a client this is sent to the server; the server never trusts a client-specified pawn.
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][AshenRespawn] World=%s Controller=%s NetMode=%d LocalRole=%s RemoteRole=%s HasConnection=%d AuthGameMode=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), static_cast<int32>(GetNetMode()),
+		*UEnum::GetValueAsString(GetLocalRole()), *UEnum::GetValueAsString(GetRemoteRole()),
+		GetNetConnection() ? 1 : 0, GetWorld() && GetWorld()->GetAuthGameMode() ? 1 : 0);
+
+	// Editor Python (and Blueprint editor utilities) run under FEditorScriptExecutionGuard, which makes
+	// AActor::GetFunctionCallspace report Local and would execute this Server RPC on the client itself.
+	// Deferring one tick lets the command work identically from the PIE console and from editor automation.
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &AAshenRelayPlayerController::SendRespawnRequest));
+	}
+}
+
+void AAshenRelayPlayerController::SendRespawnRequest()
+{
+	ServerAshenRespawn();
+}
+
+void AAshenRelayPlayerController::ServerAshenRespawn_Implementation()
+{
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][ServerAshenRespawn] World=%s Controller=%s NetMode=%d LocalRole=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), static_cast<int32>(GetNetMode()),
+		*UEnum::GetValueAsString(GetLocalRole()));
+
+	// Uses "this" (the RPC's owning controller) instead of a client-supplied target, so a client can only respawn itself.
+	if (AAshenRelayGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<AAshenRelayGameMode>() : nullptr)
+	{
+		GameMode->RespawnPlayer(this);
 	}
 }
 

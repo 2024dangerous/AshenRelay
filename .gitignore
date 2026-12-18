@@ -4,7 +4,9 @@
 /Intermediate/
 /Saved/
 /Plugins/**/Intermediate/
+/Plugins/AshenMCPBridge/Binaries/
 /Plugins/**/DerivedDataCache/
+__pycache__/
 
 # IDE generated files
 .vs/

@@ -13,6 +13,8 @@
 #include "EnhancedInputSubsystems.h"
 #include "InputActionValue.h"
 #include "AshenRelay.h"
+#include "AshenRelayPlayerState.h"
+#include "AbilitySystemComponent.h"
 
 AAshenRelayCharacter::AAshenRelayCharacter()
 {
@@ -52,22 +54,123 @@ AAshenRelayCharacter::AAshenRelayCharacter()
 	// are set in the derived blueprint asset named ThirdPersonCharacter (to avoid direct content references in C++)
 }
 
+UAbilitySystemComponent* AAshenRelayCharacter::GetAbilitySystemComponent() const
+{
+	// Forward to the player's persistent ASC. Before the PlayerState arrives (early BeginPlay / a lookup while
+	// the client has not received its PlayerState) this returns null; callers must treat null as "not ready".
+	const AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+	return RelayPlayerState ? RelayPlayerState->GetAbilitySystemComponent() : nullptr;
+}
+
+void AAshenRelayCharacter::TryBindAbilitySystem()
+{
+	if (AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>())
+	{
+		// PlayerState::BindAbilitySystemToAvatar validates that this pawn carries that PlayerState, calls
+		// InitAbilityActorInfo(PlayerState, this) only when the binding changed, and grants starter abilities once.
+		RelayPlayerState->BindAbilitySystemToAvatar(this);
+	}
+}
+
 void AAshenRelayCharacter::BeginPlay()
 {
 	Super::BeginPlay();
 
-	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][BeginPlay] World=%s Pawn=%s LocalRole=%s"),
-		*GetNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()));
+	// At this point the server pawn is spawned but not yet possessed (BeginPlay runs inside SpawnActor,
+	// before GameMode::RestartPlayer calls Possess). Clients see this when the replicated pawn first appears.
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][BeginPlay] World=%s Pawn=%s LocalRole=%s Controller=%s PlayerId=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()),
+		*GetNameSafe(GetController()), CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE);
 }
 
 void AAshenRelayCharacter::PossessedBy(AController* NewController)
 {
 	Super::PossessedBy(NewController);
 
+	// Server only. APawn::PossessedBy has already set Controller and copied Controller->PlayerState onto the pawn.
 	const APlayerState* PossessedPlayerState = GetPlayerState();
-	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][PossessedBy] World=%s Pawn=%s Controller=%s PlayerId=%d"),
-		*GetNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(NewController),
-		PossessedPlayerState ? PossessedPlayerState->GetPlayerId() : INDEX_NONE);
+	const AAshenRelayPlayerState* RelayPlayerState = Cast<AAshenRelayPlayerState>(PossessedPlayerState);
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][PossessedBy] World=%s Pawn=%s Controller=%s PlayerId=%d PlayerSlot=%d LocalRole=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(NewController),
+		PossessedPlayerState ? PossessedPlayerState->GetPlayerId() : INDEX_NONE,
+		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE,
+		*UEnum::GetValueAsString(GetLocalRole()));
+
+	// Server-side binding: Super has already set this pawn's Controller and copied Controller->PlayerState.
+	TryBindAbilitySystem();
+}
+
+void AAshenRelayCharacter::UnPossessed()
+{
+	// Old binding is cleared in APawn::UnPossessed. Capture the identity first for the log.
+	const AController* OldController = GetController();
+	APlayerState* OldPlayerState = GetPlayerState<APlayerState>();
+
+	Super::UnPossessed();
+
+	// The Pawn loses its PlayerState reference in Super, so use the captured pointer. The PlayerState only clears
+	// its ASC avatar if it still points at this pawn; a newer pawn's binding is never touched.
+	if (AAshenRelayPlayerState* RelayPlayerState = Cast<AAshenRelayPlayerState>(OldPlayerState))
+	{
+		RelayPlayerState->UnbindAbilitySystemAvatar(this);
+	}
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][UnPossessed] World=%s Pawn=%s OldController=%s PlayerId=%d LocalRole=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(OldController),
+		OldPlayerState ? OldPlayerState->GetPlayerId() : INDEX_NONE, *UEnum::GetValueAsString(GetLocalRole()));
+}
+
+void AAshenRelayCharacter::OnRep_Controller()
+{
+	Super::OnRep_Controller();
+
+	// Owning client: Controller arrives via replication (autonomous proxy). Simulated proxies on other clients
+	// do not receive a Controller here; they only see the replicated Pawn and PlayerState.
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][OnRep_Controller] World=%s Pawn=%s LocalRole=%s Controller=%s IsLocallyControlled=%d PlayerId=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()),
+		*GetNameSafe(GetController()), IsLocallyControlled() ? 1 : 0,
+		CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE);
+
+	// If PlayerState arrived before Controller, this is the first moment both references exist on the owning client.
+	TryBindAbilitySystem();
+}
+
+void AAshenRelayCharacter::OnRep_PlayerState()
+{
+	Super::OnRep_PlayerState();
+
+	// Runs on clients when the Pawn learns which PlayerState owns it. This is the client-side counterpart
+	// of the server's PossessedBy and is what links a replicated pawn to its stable PlayerId/PlayerSlot.
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	const AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][OnRep_PlayerState] World=%s Pawn=%s LocalRole=%s Controller=%s IsLocallyControlled=%d PlayerId=%d PlayerSlot=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()),
+		*GetNameSafe(GetController()), IsLocallyControlled() ? 1 : 0,
+		CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE,
+		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE);
+
+	// Client-side binding (the review's required hook): Super has already copied PlayerState onto the pawn.
+	TryBindAbilitySystem();
+}
+
+void AAshenRelayCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	// Safety net for a pawn destroyed without UnPossessed (e.g. PIE shutdown or a future direct Destroy):
+	// clear the ASC avatar only if it still points at this pawn.
+	if (AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>())
+	{
+		RelayPlayerState->UnbindAbilitySystemAvatar(this);
+	}
+
+	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][EndPlay] World=%s Pawn=%s LocalRole=%s Controller=%s PlayerId=%d Reason=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()),
+		*GetNameSafe(GetController()), CurrentPlayerState ? CurrentPlayerState->GetPlayerId() : INDEX_NONE,
+		*UEnum::GetValueAsString(EndPlayReason));
+
+	Super::EndPlay(EndPlayReason);
 }
 
 void AAshenRelayCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)

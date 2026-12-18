@@ -5,21 +5,31 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Character.h"
 #include "Logging/LogMacros.h"
+#include "AbilitySystemInterface.h"
 #include "AshenRelayCharacter.generated.h"
 
 class USpringArmComponent;
 class UCameraComponent;
 class UInputAction;
+class UAbilitySystemComponent;
 struct FInputActionValue;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogTemplateCharacter, Log, All);
 
 /**
  *  A simple player-controllable third person character
- *  Implements a controllable orbiting camera
+ *  Implements a controllable orbiting camera.
+ *
+ *  This is the player Pawn: a disposable avatar for one player. It owns movement, camera and input
+ *  bindings, while persistent per-player data lives in AAshenRelayPlayerState. Possession is granted by
+ *  the server and replicated down; the OnRep hooks below only observe that replication on clients.
+ *
+ *  D01-02: the Character also implements IAbilitySystemInterface, but its implementation forwards to the
+ *  PlayerState's ASC. A damage system can therefore ask any target Actor for its ASC and get the right one:
+ *  the player Character forwards to PlayerState, while a future enemy Character will return its own ASC.
  */
-UCLASS(abstract)
-class AAshenRelayCharacter : public ACharacter
+UCLASS()
+class AAshenRelayCharacter : public ACharacter, public IAbilitySystemInterface
 {
 	GENERATED_BODY()
 
@@ -54,11 +64,27 @@ public:
 	/** Constructor */
 	AAshenRelayCharacter();	
 
+	/** IAbilitySystemInterface: forwards to the PlayerState ASC; returns null until the PlayerState is available. */
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+
 	virtual void PossessedBy(AController* NewController) override;
+
+	virtual void UnPossessed() override;
+
+	/** Client-side: the replicated Controller arrived. */
+	virtual void OnRep_Controller() override;
+
+	/** Client-side: the replicated PlayerState arrived. */
+	virtual void OnRep_PlayerState() override;
 
 protected:
 
 	virtual void BeginPlay() override;
+
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+	/** Server: after PossessedBy. Client: after OnRep_PlayerState / OnRep_Controller. Safe to call repeatedly. */
+	void TryBindAbilitySystem();
 
 	/** Initialize input action bindings */
 	virtual void SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent) override;
@@ -97,4 +123,3 @@ public:
 	/** Returns FollowCamera subobject **/
 	FORCEINLINE class UCameraComponent* GetFollowCamera() const { return FollowCamera; }
 };
-

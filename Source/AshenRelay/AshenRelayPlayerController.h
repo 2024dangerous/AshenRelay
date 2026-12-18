@@ -10,10 +10,13 @@ class UInputMappingContext;
 class UUserWidget;
 
 /**
- *  Basic PlayerController class for a third person game
- *  Manages input mappings
+ *  Project PlayerController: the bridge between a player's input and the server-authoritative pawn.
+ *
+ *  It owns local-only concerns (Enhanced Input mapping contexts, touch controls) and is the place where
+ *  future client input is turned into server RPCs. D01 adds lifecycle logs for the client-side possession
+ *  handshake and a development respawn console command; gameplay rules stay in the GameMode.
  */
-UCLASS(abstract)
+UCLASS()
 class AAshenRelayPlayerController : public APlayerController
 {
 	GENERATED_BODY()
@@ -46,7 +49,44 @@ protected:
 	/** Input mapping context setup */
 	virtual void SetupInputComponent() override;
 
+	/** Server-side hook: the controller starts possessing a pawn. */
+	virtual void OnPossess(APawn* InPawn) override;
+
+	/** Server-side hook: the controller is about to lose its pawn (logout, respawn, destroy). */
+	virtual void OnUnPossess() override;
+
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+	/** Per-frame dev automation for external-process acceptance (-AshenNetProbe): log state, respawn once, log again. */
+	virtual void PlayerTick(float DeltaTime) override;
+
 	/** Returns true if the player should use UMG touch controls */
 	bool ShouldUseTouchControls() const;
 
+public:
+	/**
+	 *  Client-side hook called by ClientRestart when the locally controlled player receives its pawn.
+	 *  This is where an owning client finally knows "my pawn" before the server acknowledges it.
+	 */
+	virtual void AcknowledgePossession(APawn* P) override;
+
+	/**
+	 *  Development console command (Exec): "AshenRespawn" in a client console asks the server to respawn
+	 *  that player through AAshenRelayGameMode::RespawnPlayer. Useful for D01 testing until death flow exists.
+	 */
+	UFUNCTION(Exec)
+	void AshenRespawn();
+
+private:
+	/** Reliable client -> server request. The server validates ownership by using the sending controller. */
+	UFUNCTION(Server, Reliable)
+	void ServerAshenRespawn();
+
+	/** Runs on the next tick, outside any editor scripting guard, and sends ServerAshenRespawn. */
+	void SendRespawnRequest();
+
+	// -AshenNetProbe state (command-line dev switch; unused in normal play and shipping builds).
+	int32 NetProbeStage = 0;
+	float NetProbeElapsed = 0.f;
+	TWeakObjectPtr<APawn> NetProbeInitialPawn;
 };

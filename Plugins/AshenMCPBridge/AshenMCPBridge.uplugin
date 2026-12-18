@@ -1,0 +1,21 @@
+{
+    "FileVersion": 3,
+    "Version": 11,
+    "VersionName": "2.0.0-beta.11",
+    "Plugins": [
+        { "Name": "Niagara", "Enabled": true },
+        { "Name": "GameplayAbilities", "Enabled": true },
+        { "Name": "GameplayTagsEditor", "Enabled": true },
+        { "Name": "EnvironmentQueryEditor", "Enabled": true },
+        { "Name": "PropertyBindingUtils", "Enabled": true },
+        { "Name": "StateTree", "Enabled": true }
+    ],
+    "FriendlyName": "Ashen MCP Bridge",
+    "Description": "Editor-only asset, Blueprint, animation, GAS and AI tools for AshenMCP.",
+    "Category": "Editor",
+    "EnabledByDefault": false,
+    "CanContainContent": false,
+    "Modules": [
+        { "Name": "AshenMCPBridge", "Type": "Editor", "LoadingPhase": "Default" }
+    ]
+}
