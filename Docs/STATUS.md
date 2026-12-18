@@ -25,7 +25,7 @@ D01-03 / D03 的说明与遗留：
 
 ### 2026-12-18 · D03 GAS 属性、技能、消耗/冷却、伤害、死亡与重生清理 · DeepSeek Harness / d03-20261218
 
-- 用户确认 D01 行为验收并授权直接开始 D03。开工前备份到 `Saved/Backups/D03-20261218-pre/`；本轮改动未提交、未推送。
+- 用户确认 D01 行为验收并授权直接开始 D03。开工前备份到 `Saved/Backups/D03-20261218-pre/`；D03 改动已提交 `4731e96`（`feat: complete D03 GAS combat, death and respawn rules`）并推送 `origin/main`（2026-12-18）。
 - 新增源码（`Source/AshenRelay`）：
   - `AshenRelayGameplayTags.h/.cpp`：原生 GameplayTag `State.Dead`、`State.Downed`、`State.Control.Stunned`、`State.Combo`、`Ability.Strike`、`Cooldown.Strike`、`Effect.Respawn.Clear`、`Effect.Respawn.Persist`、`Data.Damage`（不依赖标签表资产，DS/客户端均可用）。
   - `AshenRelayGameplayEffects.h/.cpp`：`UAshenRelayGameplayEffectBase : UGameplayEffect`（Abstract）+ 6 个原生 GE。`StrikeCostEffect`：Instant，Stamina -20（GAS `CheckCost` 要求 `Current + Cost >= 0`）；`StrikeCooldownEffect`：5s HasDuration，授予 `Cooldown.Strike`，AssetTag 带 `Effect.Respawn.Persist`；`DamageEffect`：Instant，SetByCaller `Data.Damage` 修改非复制 meta 属性 `IncomingDamage`；`DeathStateEffect`：Infinite，授予 `State.Dead`，AssetTag `Effect.Respawn.Clear`；`TemporaryCombatStateEffect`：60s，授予 `State.Downed`/`State.Control.Stunned`/`State.Combo`，Clear；`TemporaryBuffEffect`：60s，MaxStamina +20，Clear。基类用 `CreateDefaultSubobject<UAssetTagsGameplayEffectComponent>("AssetTags")` / `UTargetTagsGameplayEffectComponent("TargetTags")` 并把组件加入 `GEComponents`，避免 CDO 构造期 `UGameplayEffect::AddComponent`/`FindOrAddComponent` 的 `NewObject` 导致模块加载 Fatal。
@@ -45,8 +45,8 @@ D01-03 / D03 的说明与遗留：
   - 独立 `AshenRelayServer` 可执行文件与打包仍未在源码版引擎/打包环境验证（Launcher 限制）；DS 验收为独立 `UnrealEditor.exe -server` 进程。
   - 探针中客户端使用 `-d3d11`：D3D12 冷启动时 `PathTracingMainRG` RTPSO 编译约 50s+，曾使第二个客户端 LoadMap 113s 超过服务器 60s 待连接超时；`-d3d11` 可避开该环境/shader 编译问题（非玩法缺陷）。探针等待冷却时以 GE 实际移除为准（冷却剩余 0.02s 时 GAS 仍会拒绝激活）。
   - 敌人/Boss 的 Character 自持 ASC 尚未实现（D05）；`GameplayCueNotifyPaths` 未配置的引擎警告仍在；`run_test.py` 报告仍写 `d01-02-` 前缀（仅命名）；`Saved/AshenMCP` 下本地脚本与日志不入库。
-- 资源：DS 与两个客户端进程已结束；编辑器保持运行并停在 `L_ProvingGround`（无 PIE、无未保存包）。改动未提交。
-- 下一步：请用户定下一阶段优先级（建议 D02 或 D04）；敌人 ASC 随 D05；确认后可提交 D03 改动。
+- 资源：DS 与两个客户端进程已结束；编辑器保持运行并停在 `L_ProvingGround`（无 PIE、无未保存包）。D03 已提交 `4731e96` 并推送 `origin/main`。
+- 下一步：请用户定下一阶段优先级（建议 D02 或 D04）；敌人 ASC 随 D05。
 
 ### 2026-12-18 · D01-03 独立 Dedicated Server 验收 · DeepSeek Harness / lead-20261218
 
