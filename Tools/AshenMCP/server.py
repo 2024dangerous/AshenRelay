@@ -17,7 +17,7 @@ QUEUE = ROOT / "Saved" / "AshenMCP" / "v1_1"
 TOOLS = {
     "pie_check": "Check an active in-process pair against server player IDs, roles and position deltas.",
     "pie_test_pair": "Start PIE with current settings on a clean map, require two matching snapshots of two clients and one server, then stop and verify restoration.",
-    "pie_test_respawn": "Start a clean pair PIE, verify ASC identity/avatar/interface/grant/delegate and attribute replication, respawn both players first from the owning clients and then from the server, then stop and verify restoration. Covers D01-01 and D01-02 acceptance.",
+    "pie_test_respawn": "Start a clean pair PIE, verify ASC identity/avatar/interface/grant/delegate, D03 strike cost/cooldown/damage, death replication and auto respawn, temporary-state cleanup and cooldown retention across auto/client/server respawns, then stop and verify restoration. Covers D01-01, D01-02 and D03 acceptance.",
     "asset_sizes": "Rank saved Content .uasset/.umap sizes, excluding external packages. Optional relative filename filter.",
     "log_summary": "Count severity lines in the last 2 MB of editor log with optional substring filter.",
     "assets": "Search up to 100 project asset/map paths by substring, even offline.",
@@ -147,7 +147,7 @@ def handle(message):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in versions else versions[-1],
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.13"}}
+                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.14"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

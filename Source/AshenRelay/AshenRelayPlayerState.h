@@ -45,12 +45,16 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "AshenRelay|GAS")
 	TObjectPtr<UAbilitySystemComponent> AbilitySystemComponent;
 
-	/** Player-owned attributes (Health/MaxHealth/Stamina/MaxStamina for now), registered as a spawned attribute set. */
+	/** Player-owned attributes (Health/MaxHealth/Stamina/MaxStamina + non-replicated IncomingDamage). */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "AshenRelay|GAS")
 	TObjectPtr<UAshenRelayAttributeSet> AttributeSet;
 
+	/** True from the moment Health reaches zero until PrepareForRespawn clears the death state. Replicated to all clients. */
+	UPROPERTY(ReplicatedUsing = OnRep_IsDead, BlueprintReadOnly, Category = "AshenRelay|Combat")
+	bool bIsDead = false;
+
 	/**
-	 *  Long-term starter ability granted exactly once by the server. Defaults to the native D01-02 probe;
+	 *  Long-term starter ability granted exactly once by the server. Defaults to the D03 strike ability;
 	 *  the PlayerState Blueprint can override it without touching code.
 	 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "AshenRelay|GAS")
@@ -68,10 +72,34 @@ public:
 
 	/**
 	 *  Server-only respawn cleanup entry, called by GameMode::RespawnPlayer before the old pawn is unpossessed.
-	 *  D01-02 reserves the hook and stops active abilities on the old avatar; D03 owns the concrete rules for
-	 *  keeping long-term abilities/cooldowns, clearing death/downed/control/combo state and restoring resources.
+	 *  D03 rules: cancel active abilities, remove active effects without Effect.Respawn.Persist (death/downed/
+	 *  control/combo/temporary buffs), keep long-term abilities and remaining cooldowns, clear the dead flag and
+	 *  restore Health/Stamina to their maxima.
 	 */
 	void PrepareForRespawn(APawn* OldPawn);
+
+	/** Flips the replicated dead flag (authoritative call). Movement lock is applied through the current Character. */
+	void SetDeadState(bool bNewDead);
+
+	/** True while the player is dead; blocks activation and further damage until respawn cleanup. */
+	UFUNCTION(BlueprintPure, Category = "AshenRelay|Combat")
+	bool IsDead() const { return bIsDead; }
+
+	/** True when the replicated State.Dead gameplay tag is currently owned (independent check of GAS tag replication). */
+	UFUNCTION(BlueprintPure, Category = "AshenRelay|Combat")
+	bool HasDeadTag() const;
+
+	/** Number of temporary respawn-cleared state tags currently owned (Downed + Stunned + Combo), 0..3. */
+	UFUNCTION(BlueprintPure, Category = "AshenRelay|Combat")
+	int32 GetTemporaryStateTagCount() const;
+
+	/** Remaining cooldown seconds for Cooldown.Strike; 0 when not cooling down. */
+	UFUNCTION(BlueprintPure, Category = "AshenRelay|Combat")
+	float GetStrikeCooldownRemaining() const;
+
+	/** Number of active GameplayEffects on the player ASC (used by D03 probes to verify respawn cleanup). */
+	UFUNCTION(BlueprintPure, Category = "AshenRelay|GAS")
+	int32 GetActiveEffectCount() const;
 
 	// --- Read-only diagnostics used by the PIE acceptance test (and useful for later UI/debug) ---
 	UFUNCTION(BlueprintPure, Category = "AshenRelay|GAS")
@@ -108,13 +136,25 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AshenRelay|GAS")
 	float GetMaxStaminaValue() const;
 
-	/** D01-02 probe (server only): activate the granted starter ability once. */
-	UFUNCTION(BlueprintCallable, Category = "AshenRelay|GAS")
-	bool ActivateStarterAbilityForTest();
+	/** D03 probe (server only): trigger the granted strike ability against Target through the normal GAS activation path. */
+	UFUNCTION(BlueprintCallable, Category = "AshenRelay|Combat")
+	bool ActivateStrikeForTest(AActor* Target);
+
+	/** D03 probe (server only): apply damage to this player through the damage GameplayEffect pipeline. */
+	UFUNCTION(BlueprintCallable, Category = "AshenRelay|Combat")
+	bool ApplyDamageToSelfForTest(float Amount);
+
+	/** D03 probe (server only): apply temporary combat tags (Downed/Stunned/Combo) and a temporary MaxStamina buff. */
+	UFUNCTION(BlueprintCallable, Category = "AshenRelay|Combat")
+	bool ApplyTemporaryStateForTest();
 
 	/** D01-02 probe (server only): set the Health base value to verify attribute replication and RepNotify. */
 	UFUNCTION(BlueprintCallable, Category = "AshenRelay|GAS")
 	bool SetHealthForTest(float NewHealth);
+
+	/** D03 probe (server only): set Stamina base value to test insufficient-cost rejection and replication. */
+	UFUNCTION(BlueprintCallable, Category = "AshenRelay|Combat")
+	bool SetStaminaForTest(float NewStamina);
 
 	/**
 	 *  Writes a compact, comparable ASC snapshot to the log. Works on the server and on clients, so external
@@ -130,6 +170,13 @@ protected:
 	/** Runs on clients when the replicated slot arrives (and when it changes later). */
 	UFUNCTION()
 	void OnRep_PlayerSlot();
+
+	/** Runs on clients when the death flag changes; applies the movement lock/unlock to the current pawn. */
+	UFUNCTION()
+	void OnRep_IsDead();
+
+	/** Server: Health reached zero through the damage pipeline. Marks dead, applies State.Dead and schedules respawn. */
+	void HandleHealthDepleted();
 
 	/** Server only: grants StartupAbilityClass one time for this PlayerState; never re-granted after a respawn. */
 	void EnsureStartupAbilitiesGranted();

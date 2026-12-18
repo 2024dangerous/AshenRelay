@@ -13,12 +13,14 @@
 	GAMEPLAYATTRIBUTE_VALUE_SETTER(PropertyName) \
 	GAMEPLAYATTRIBUTE_VALUE_INITTER(PropertyName)
 
+DECLARE_MULTICAST_DELEGATE(FOnAshenRelayHealthDepleted);
+
 /**
  *  Player attribute set owned by AAshenRelayPlayerState's AbilitySystemComponent.
  *
- *  D01-02 only establishes the data + replication plumbing (separate RepNotify per attribute) so that
- *  attribute changes can be observed on every client before gameplay rules exist. The starting values are
- *  placeholders; D03 defines how health/stamina are consumed, restored and clamped by rules.
+ *  D03 defines the rules: Health/Stamina are clamped to their maxima, IncomingDamage is a non-replicated meta
+ *  attribute that converts an instant damage GameplayEffect into Health loss, and reaching zero Health notifies
+ *  the owning PlayerState (server only) through OnHealthDepleted.
  */
 UCLASS()
 class UAshenRelayAttributeSet : public UAttributeSet
@@ -27,6 +29,9 @@ class UAshenRelayAttributeSet : public UAttributeSet
 
 public:
 	UAshenRelayAttributeSet();
+
+	static constexpr float DefaultMaxHealth = 100.f;
+	static constexpr float DefaultMaxStamina = 100.f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|Attributes", ReplicatedUsing = OnRep_Health)
 	FGameplayAttributeData Health;
@@ -44,7 +49,19 @@ public:
 	FGameplayAttributeData MaxStamina;
 	ASHENRELAY_ATTRIBUTE_ACCESSORS(UAshenRelayAttributeSet, MaxStamina)
 
+	/** Meta attribute: never replicated; consumed and cleared inside PostGameplayEffectExecute. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|Attributes")
+	FGameplayAttributeData IncomingDamage;
+	ASHENRELAY_ATTRIBUTE_ACCESSORS(UAshenRelayAttributeSet, IncomingDamage)
+
+	/** Server-side notification when Health reaches zero through the damage GameplayEffect pipeline. */
+	FOnAshenRelayHealthDepleted OnHealthDepleted;
+
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	virtual void PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue) override;
+	virtual void PostAttributeChange(const FGameplayAttribute& Attribute, float OldValue, float NewValue) override;
+	virtual void PostGameplayEffectExecute(const FGameplayEffectModCallbackData& Data) override;
 
 protected:
 	/** Each attribute has its own RepNotify (rather than one coarse "all attributes changed") so D03/D07 can measure per-attribute update timing. */

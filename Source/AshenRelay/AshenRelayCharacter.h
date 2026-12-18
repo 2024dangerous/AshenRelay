@@ -67,6 +67,9 @@ public:
 	/** IAbilitySystemInterface: forwards to the PlayerState ASC; returns null until the PlayerState is available. */
 	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
 
+	/** Stops or restores locomotion while the owning PlayerState is dead; safe to call on server and clients. */
+	void ApplyDeadState(bool bDead);
+
 	virtual void PossessedBy(AController* NewController) override;
 
 	virtual void UnPossessed() override;

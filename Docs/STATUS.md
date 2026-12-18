@@ -1,15 +1,15 @@
 # AshenRelay 当前进度与交接
 
-更新于 2026-12-18。当前阶段 **D01 行为验收已满足：双人 PIE 与独立 Dedicated Server 进程均完成身份/控制权/重生重绑与 ASC 检查；`AshenRelayServer` 目标文件已加，但本机 Launcher 安装版 UE 5.8 不支持构建 Server target（待源码版引擎/打包环境验证）**。死亡流程与 D02–D08 尚未验收。
+更新于 2026-12-18。当前阶段 **D01 行为验收已满足；D03 GAS 属性、技能、消耗/冷却、伤害、死亡与重生清理已在双人 PIE 与独立 Dedicated Server 进程验收通过**。D02、D04–D08 与敌人/Boss ASC 尚未验收；`AshenRelayServer` 目标文件已加，但本机 Launcher 安装版 UE 5.8 不支持构建 Server target（待源码版引擎/打包环境验证）。
 
 ## 下一步
 
-**D01 已收尾；下一阶段在 D02 与 D03 之间二选一，请用户定优先级。** 建议优先 D03（GAS 属性/技能/冷却/伤害/死亡），因为 ASC 骨架、属性集与重生入口已就位；若想先做手感，则先 D02（移动/闪避/锁定/镜头）。双人 PIE 仍是日常联调入口（Play As Client、2 个客户端），独立 DS 可用 `UnrealEditor.exe -server` + `-game` 客户端复测。
+**D03 已收尾；下一阶段在 D02（移动、闪避、锁定和摄像机）与 D04（普攻连段、命中和受击）之间请用户定优先级。** D03 已把 ASC 属性、技能消耗/冷却/伤害、死亡与自动重生、重生清理规则落地；敌人/Boss 的 Character 自持 ASC 仍留待 D05。双人 PIE 仍是日常联调入口（Play As Client、2 个客户端），独立 DS 可用 `UnrealEditor.exe -server -port=N -AshenD03Probe` + 两个 `-game -d3d11` 客户端复测（脚本示例见 `Saved/AshenMCP/ds_probe_d03.py`，本地文件不入库）。
 
-D01-03 的说明与遗留：
+D01-03 / D03 的说明与遗留：
 
 - **验收方式**：Launcher 安装版 UE 5.8 不提供 Server target 构建支持（`Server targets are not currently supported from this engine distribution.`，且未安装 `UnrealServer` 库），所以 `AshenRelayServer.Target.cs` 虽已加入、`AshenRelayServer Win64 Development` 本机无法产出可执行文件。实际验收用 Epic 文档的未烘焙 DS 模式：独立 `UnrealEditor.exe <project> <map> -server -port=N` 进程 + 两个独立 `UnrealEditor.exe <project> 127.0.0.1:N -game` 客户端，是真实跨进程网络（DS NetMode=1，客户端 NetMode=3）。**独立 Server 可执行文件/打包仍未在源码版引擎或打包环境验证**；有该环境时应补 `BuildCookRun` 或 Server target 构建复测。
-- **D03 补全重生规则**：`PrepareForRespawn` 目前只取消进行中的技能；请按 [评审](ROADMAP.md#d01-02-asc-归属评审) 实现长期技能/剩余冷却保留、死亡/倒地/控制/连招清理、生命/体力恢复、临时增益按效果配置去留，并用冷却、生命、临时状态用例验证。
+- **D03 补全重生规则（已完成，2026-12-18）**：`PrepareForRespawn` 已按 [评审](ROADMAP.md#d01-02-asc-归属评审) 实现长期技能/剩余冷却保留、死亡/倒地/控制/连招与临时增益清理、生命/体力恢复；冷却、生命、临时状态与死亡用例均通过 PIE 与独立 DS 验收，详见最新交接记录。
 - **敌人/Boss 的 Character 自持 ASC**（Minimal 复制）随第一个敌人（D03/D05）落地；当前只实施了玩家侧，统一接口仍是 `IAbilitySystemInterface`。
 - 复制观察：Mixed 下玩家 ASC 的 Owner 链已核对（服务端与 owning client 的 PlayerState Owner=PlayerController 且有连接；simulated proxy 的 PlayerState 无 Owner，符合预期）。属性变更已能在两个客户端触发 RepNotify；**队友视角更新延迟与网络更新频率尚未量化**，留待 D07/复制调优。
 - 已知引擎提示：`LogAbilitySystem` 警告未配置 `GameplayCueNotifyPaths` 而回退扫描 `/Game`；等 D03/D04 出现 GameplayCue 资产时再配置。
@@ -22,6 +22,31 @@ D01-03 的说明与遗留：
 空表表示当前文件中没有登记的任务。并行分支由集成会话统一协调。
 
 ## 交接记录（最新在前）
+
+### 2026-12-18 · D03 GAS 属性、技能、消耗/冷却、伤害、死亡与重生清理 · DeepSeek Harness / d03-20261218
+
+- 用户确认 D01 行为验收并授权直接开始 D03。开工前备份到 `Saved/Backups/D03-20261218-pre/`；本轮改动未提交、未推送。
+- 新增源码（`Source/AshenRelay`）：
+  - `AshenRelayGameplayTags.h/.cpp`：原生 GameplayTag `State.Dead`、`State.Downed`、`State.Control.Stunned`、`State.Combo`、`Ability.Strike`、`Cooldown.Strike`、`Effect.Respawn.Clear`、`Effect.Respawn.Persist`、`Data.Damage`（不依赖标签表资产，DS/客户端均可用）。
+  - `AshenRelayGameplayEffects.h/.cpp`：`UAshenRelayGameplayEffectBase : UGameplayEffect`（Abstract）+ 6 个原生 GE。`StrikeCostEffect`：Instant，Stamina -20（GAS `CheckCost` 要求 `Current + Cost >= 0`）；`StrikeCooldownEffect`：5s HasDuration，授予 `Cooldown.Strike`，AssetTag 带 `Effect.Respawn.Persist`；`DamageEffect`：Instant，SetByCaller `Data.Damage` 修改非复制 meta 属性 `IncomingDamage`；`DeathStateEffect`：Infinite，授予 `State.Dead`，AssetTag `Effect.Respawn.Clear`；`TemporaryCombatStateEffect`：60s，授予 `State.Downed`/`State.Control.Stunned`/`State.Combo`，Clear；`TemporaryBuffEffect`：60s，MaxStamina +20，Clear。基类用 `CreateDefaultSubobject<UAssetTagsGameplayEffectComponent>("AssetTags")` / `UTargetTagsGameplayEffectComponent("TargetTags")` 并把组件加入 `GEComponents`，避免 CDO 构造期 `UGameplayEffect::AddComponent`/`FindOrAddComponent` 的 `NewObject` 导致模块加载 Fatal。
+  - `AshenRelayCombatStatics.h/.cpp`：`GetAttributeSet`（返回 `const UAshenRelayAttributeSet*`）、`ApplyDamage(SourceASC, TargetASC, Amount)`：仅 Authority 生效，目标带 `State.Dead` 直接拒绝并打 `[ApplyDamage][RejectedDead]`，否则通过 `DamageEffect` + `Data.Damage` SetByCaller 走 GAS 管线，日志 `[DamageApplied]`/`[ApplyDamage]`。
+  - `AshenRelayStrikeAbility.h/.cpp`：`UAshenRelayStrikeAbility`（InstancedPerActor、ServerOnly）替换并删除 `AshenRelayStarterAbility.h/.cpp`；绑定 Cost/Cooldown GE；`Ability.Strike`；`ActivationBlockedTags = State.Dead/State.Downed/State.Control.Stunned`；`CanActivateAbility` 校验 Authority/Avatar/非 Dead；`ActivateAbility` 拒绝无效目标、目标 Dead、来源 Downed/Stunned；`CommitAbility` 通过后才结算 40 伤害，失败时体力/冷却/伤害均不变。
+- 修改源码：
+  - `AshenRelayAttributeSet.h/.cpp`：新增 `IncomingDamage` meta 属性（不复制）；`PostGameplayEffectExecute` 仅在 `IncomingDamage` 变化时结算，把伤害落到 Health（clamp 到 0..MaxHealth）并在 Health ≤ 0 时广播 `OnHealthDepleted`；MaxHealth/MaxStamina 降低时夹紧当前值；Health/Stamina/MaxHealth/MaxStamina 继续独立 RepNotify 并打日志。
+  - `AshenRelayPlayerState.h/.cpp`：默认初始技能改为 Strike；`HandleHealthDepleted` 在服务端应用 `DeathStateEffect`、`CancelAllAbilities`、通知 GameMode 并只处理一次；`PrepareForRespawn` 按已批准策略执行：`CancelAllAbilities` → 遍历活动 GE，AssetTags 含 `Effect.Respawn.Persist` 的保留（含剩余冷却时间），其余移除并打 `[PrepareForRespawn][Effect] Action=Keep/Remove` → `SetDeadState(false)` → `IncomingDamage=0`、Health=MaxHealth、Stamina=MaxStamina；`PrepareForRespawn`/`StateDump` 增加 Dead/DeadTag/TempTags/CooldownRemaining/ActiveEffects 等；测试入口 `ActivateStrikeForTest(Target)`（`InternalTryActivateAbility` + Target Payload）、`ApplyDamageToSelfForTest`、`ApplyTemporaryStateForTest`、`SetHealthForTest`、`SetStaminaForTest` 及只读 getter `IsDead`/`HasDeadTag`/`GetTemporaryStateTagCount`/`GetStrikeCooldownRemaining`/`GetActiveEffectCount` 等。
+  - `AshenRelayCharacter.h/.cpp`：复制 `bIsDead`（RepNotify），`ApplyDeadState` 在死亡时停止并锁移动（`MOVE_None`），复活时恢复 `MOVE_Walking`；服务端和客户端都记录日志。
+  - `AshenRelayGameMode.h/.cpp`：`NotifyPlayerDied` 用弱引用 lambda + `SetTimer` 按 `RespawnDelay=3s` 自动调用 `RespawnPlayer`；`RespawnPlayer`/`Logout` 清理待重生定时器；非 Shipping 新增 `-AshenD03Probe` 开发探针（`BeginPlay` 启动 `TickD03Probe`，仅在显式命令行参数下启用），自动驱动两名玩家覆盖低体力拒绝、施放/扣体力/冷却、冷却中拒绝、临时状态与控制标签阻断、死亡/死亡后伤害与施法拒绝、3s 自动重生、冷却跨重生保留至到期、重生后再次施法、第二次死亡与带冷却的第二次重生。
+- MCP（`Tools/AshenMCP`、`Content/Python`，beta.14，219 工具，+3）：`pie_snapshot` 增加 `dead`/`dead_tag`/`temp_tags`/`cooldown_remaining`/`active_effects`；`pie_asc_activate` 改走 `ActivateStrikeForTest(other pawn)`；新增 `pie_asc_stamina`、`pie_asc_damage`、`pie_asc_temp_state`；`pie_test_respawn` 扩为 D03 验收（基线、低体力拒绝、施放消耗/伤害/冷却、冷却拒绝与到期、临时状态与标签、控制阻断、死亡与死亡后拒绝、自动重生、冷却跨第二次死亡/重生延续、重生后施法、client/server 触发重生清理临时状态并保留冷却）；`init_unreal.py` PIE 放行名单同步更新。详见 [Tools/AshenMCP/CHANGELOG.md](../Tools/AshenMCP/CHANGELOG.md)。
+- 编译（本机 Launcher UE 5.8）：`Build.bat AshenRelayEditor Win64 Development -NoUBA` 能完成 UHT 生成，但 UBT 内所有 `cl.exe` 以退出码 5 失败且无诊断（未改动源文件同样失败）；改用 UBT 生成的 `.obj.rsp` 逐个调用 MSVC `cl.exe` 编译、`link.exe @"UnrealEditor-AshenRelay.dll.rsp"` 链接成功（exit 0）。首次运行时在模块加载因 GE 构造期 `NewObject` Fatal，改用默认子对象方案后重启编辑器正常加载。**这是本机 UBT/环境问题，不是项目代码错误；其他机器优先直接用 UBT 构建。**
+- 实际验证：
+  - **双人 PIE**（最新 DLL，`/Game/AshenRelay/Maps/L_ProvingGround`）：`pie_test_respawn` passed（issues: []，报告 `Saved/AshenMCP/Reports/d01-02-pie_test_respawn.json`，文件名前缀沿用旧脚本）；`pie_test_pair` passed（`d01-02-pie_test_pair.json`）；`test_dependencies /Game/AshenRelay` 7/7、`test_blueprints /Game/AshenRelay/Blueprints` 5/5；结束后 `dirty_packages` 为空、`pie_snapshot` 为空（PIE 已停）。
+  - **独立 DS**（未烘焙模式）：本地脚本 `Saved/AshenMCP/ds_probe_d03.py`（不入库）启动 `UnrealEditor.exe -server -port=N -AshenD03Probe` + 两个 `-game -d3d11` 独立客户端，**66/66 断言通过**，报告 `Saved/AshenMCP/Reports/d03-ds.json`，日志 `Saved/Logs/DSProbeD03/{server,client1,client2}.log`。核对要点：体力 10 时施放被拒且体力不变(10)；体力 25 施放成功→体力 5、目标 Health 100→60、冷却 5.0s、服务端 `ActiveEffects=1`；冷却中再次施放被拒且体力保持 50；临时状态后 TempTags=3、MaxStamina 120、ActiveEffects=3；控制标签阻断施放；200 伤害击杀→Health 0、Dead/DeadTag=1，死亡后伤害 2 次被 `RejectedDead` 拒绝、死亡后施法被拒；3s 自动重生生成新 Pawn、Health/Stamina/Max 100、TempTags 0、Dead 0；首次重生 PrepareForRespawn 每玩家 Keep 冷却(剩余约 1.49s)/Remove 死亡+临时战斗+临时增益共 3 个、`[PrepareForRespawn][End]` ActiveEffects=1；冷却到期后重生后施法成功（冷却重新 5s、目标 100→60、体力 100→80）；第二次死亡后 3s 重生仍保留冷却（剩余约 2s、ActiveEffects=1、RemovedEffects=1、KeptEffects=1）；两客户端均收到 `OnRep_Health` 100→60→0→100、`OnRep_MaxStamina` 120→100、`OnRep_IsDead` Dead=1/0 与 `ApplyDeadState` 移动锁定/恢复；三进程无 Fatal/Ensure/Assertion。
+- 未验证/遗留：
+  - 独立 `AshenRelayServer` 可执行文件与打包仍未在源码版引擎/打包环境验证（Launcher 限制）；DS 验收为独立 `UnrealEditor.exe -server` 进程。
+  - 探针中客户端使用 `-d3d11`：D3D12 冷启动时 `PathTracingMainRG` RTPSO 编译约 50s+，曾使第二个客户端 LoadMap 113s 超过服务器 60s 待连接超时；`-d3d11` 可避开该环境/shader 编译问题（非玩法缺陷）。探针等待冷却时以 GE 实际移除为准（冷却剩余 0.02s 时 GAS 仍会拒绝激活）。
+  - 敌人/Boss 的 Character 自持 ASC 尚未实现（D05）；`GameplayCueNotifyPaths` 未配置的引擎警告仍在；`run_test.py` 报告仍写 `d01-02-` 前缀（仅命名）；`Saved/AshenMCP` 下本地脚本与日志不入库。
+- 资源：DS 与两个客户端进程已结束；编辑器保持运行并停在 `L_ProvingGround`（无 PIE、无未保存包）。改动未提交。
+- 下一步：请用户定下一阶段优先级（建议 D02 或 D04）；敌人 ASC 随 D05；确认后可提交 D03 改动。
 
 ### 2026-12-18 · D01-03 独立 Dedicated Server 验收 · DeepSeek Harness / lead-20261218
 

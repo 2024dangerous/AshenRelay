@@ -62,6 +62,25 @@ UAbilitySystemComponent* AAshenRelayCharacter::GetAbilitySystemComponent() const
 	return RelayPlayerState ? RelayPlayerState->GetAbilitySystemComponent() : nullptr;
 }
 
+void AAshenRelayCharacter::ApplyDeadState(bool bDead)
+{
+	if (UCharacterMovementComponent* Movement = GetCharacterMovement())
+	{
+		if (bDead)
+		{
+			Movement->StopMovementImmediately();
+			Movement->DisableMovement();
+		}
+		else if (Movement->MovementMode == MOVE_None)
+		{
+			Movement->SetMovementMode(MOVE_Walking);
+		}
+	}
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][ApplyDeadState] World=%s Pawn=%s LocalRole=%s Dead=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), bDead ? 1 : 0);
+}
+
 void AAshenRelayCharacter::TryBindAbilitySystem()
 {
 	if (AAshenRelayPlayerState* RelayPlayerState = GetPlayerState<AAshenRelayPlayerState>())

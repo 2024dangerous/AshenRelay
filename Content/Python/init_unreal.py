@@ -12,7 +12,7 @@ def execute(name, query):
     playing = level.is_in_play_in_editor()
     import ashen_commands
     if name in ashen_commands.COMMANDS:
-        if playing and name not in ("pie_snapshot", "dirty_packages", "pie_respawn", "pie_asc_activate", "pie_asc_health"):
+        if playing and name not in ("pie_snapshot", "dirty_packages", "pie_respawn", "pie_asc_activate", "pie_asc_health", "pie_asc_stamina", "pie_asc_damage", "pie_asc_temp_state"):
             raise RuntimeError("End PIE before editing")
         import ashen_editor
         return ashen_editor.execute(name, query)

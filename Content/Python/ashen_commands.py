@@ -282,8 +282,11 @@ COMMANDS = {
     "level_open": ("Open an existing map. Requires clean editor.", {"path":PATH}),
     "pie_snapshot": ("Read player IDs, network roles, positions and velocities per PIE world.", {}),
     "pie_respawn": ("Ask PIE players to respawn through AshenRespawn. source=server calls the server controllers; source=client calls each owning client controller through the Server RPC.", {"source":{"type":"string","enum":["server","client"]}}),
-    "pie_asc_activate": ("D01-02 probe: activate the granted starter ability once on each server PlayerState in PIE.", {}),
+    "pie_asc_activate": ("D03 probe: activate the strike ability on each server PlayerState in PIE against the other player's pawn.", {}),
     "pie_asc_health": ("D01-02 probe: set Health on each server PlayerState in PIE to check attribute replication and RepNotify.", {"health":{"type":"number","minimum":0,"maximum":100000}}),
+    "pie_asc_stamina": ("D03 probe: set Stamina on each server PlayerState in PIE and return the resulting combat state.", {"stamina":{"type":"number","minimum":0,"maximum":100000}}),
+    "pie_asc_damage": ("D03 probe: apply damage to each server PlayerState in PIE through the GameplayEffect pipeline and return the resulting combat state.", {"amount":{"type":"number","minimum":0.1,"maximum":100000}}),
+    "pie_asc_temp_state": ("D03 probe: apply temporary Downed/Stunned/Combo tags and a temporary MaxStamina buff to each server PlayerState in PIE.", {}),
     "pie_test_replication": ("Start a clean in-process 2-client + server PIE test using BP_K2RelayProbe. "
                              "It sends 10 hits, checks all three Health values after each and stops PIE. "
                              "Once status.playing is false, use action=result to read the last run.",

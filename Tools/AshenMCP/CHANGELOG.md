@@ -2,6 +2,15 @@
 
 按发布版本倒序记录。功能批次与版本号分别跟踪，见 [ROADMAP.md](ROADMAP.md)。早期条目依据项目会话记录回填，工具数只列有记录的版本。
 
+## 2.0.0-beta.14 · 2026-12-18 · D03 GAS 战斗与重生验收扩展
+
+新增 3 个工具，共 219 个，原生接口数不变。不需要重新构建 AshenMCPBridge，但需重新加载编辑器/MCP 客户端工具列表并重启编辑器（`init_unreal.py` 的 PIE 放行名单有更新）。
+
+- `pie_snapshot` 增加 D03 观测字段：`dead`（`IsDead`）、`dead_tag`（`State.Dead`）、`temp_tags`（Downed/Stunned/Combo 计数）、`cooldown_remaining`（`Cooldown.Strike` 剩余秒数）、`active_effects`（服务端活动 GE 数）；原有 ASC/属性/槽位/位置字段保留。`read_bool()` 兼容 Python 暴露的 `is_dead` 布尔属性。
+- `pie_asc_activate` 改走正式技能：服务端对每个 PlayerState 调 `ActivateStrikeForTest(对方 Pawn)`（Strike 替换了已删除的 StarterAbility）；新增 `pie_asc_stamina`（参数 `stamina`，调 `SetStaminaForTest`）、`pie_asc_damage`（参数 `amount`，调 `ApplyDamageToSelfForTest`，经 GE 伤害管线）、`pie_asc_temp_state`（调 `ApplyTemporaryStateForTest`，应用 Downed/Stunned/Combo 与 60s MaxStamina +20）。`pie_asc_health` 保留。
+- `pie_test_respawn` 扩展为 D01-01/D01-02/D03 综合验收：基线 → 体力 10 施放拒绝（Stamina 不变）→ 体力 25 施放成功（体力 5、目标 Health 60、服务端冷却约 5s、`active_effects=1`）→ 冷却中施放拒绝（体力 50 不变）→ 冷却到期（`active_effects=0`）→ 临时状态（`temp_tags=3`、MaxStamina 120、`active_effects=2`）→ 控制标签阻断施放 → 200 伤害击杀（Health 0、Dead/DeadTag、死亡后拒绝施放与伤害）→ 3s 自动重生（新 Pawn、资源回满、临时状态清空、`active_effects=0`）→ 第二次死亡与自动重生验证冷却剩余时间延续 → 重生后再次施放 → client/server 触发重生清理临时状态并保留冷却；每阶段检查服务端、owning client 与 simulated proxy 的复制字段。
+- 实测（最新 DLL，`/Game/AshenRelay/Maps/L_ProvingGround`）：`pie_test_respawn` passed、`pie_test_pair` passed；`test_dependencies /Game/AshenRelay` 7/7、`test_blueprints /Game/AshenRelay/Blueprints` 5/5。报告：`Saved/AshenMCP/Reports/d01-02-pie_test_respawn.json`、`d01-02-pie_test_pair.json`、`d01-02-test_dependencies.json`、`d01-02-test_blueprints.json`（前缀沿用旧 `run_test.py`）。另以非 Shipping 的 `-AshenD03Probe` + 独立 `UnrealEditor.exe -server` 进程与两个 `-game -d3d11` 客户端完成 66/66 断言（`Saved/AshenMCP/Reports/d03-ds.json`）。`server.py` 中 `pie_test_respawn` 工具描述已同步为 D01-01/D01-02/D03 范围。
+
 ## 2.0.0-beta.13 · 2026-12-18 · D01-02 GAS 验收扩展
 
 新增 2 个工具，共 216 个，原生接口数不变。不需要重新构建 AshenMCPBridge，但需重新加载编辑器/MCP 客户端工具列表并重启编辑器（`init_unreal.py` 的 PIE 放行名单有更新）。

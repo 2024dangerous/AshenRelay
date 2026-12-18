@@ -7,6 +7,10 @@
 #include "AshenRelayPlayerController.h"
 #include "AshenRelayPlayerState.h"
 #include "Engine/World.h"
+#include "GameFramework/GameStateBase.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "TimerManager.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
@@ -63,6 +67,11 @@ void AAshenRelayGameMode::Logout(AController* Exiting)
 	const APlayerState* PlayerState = Exiting ? Exiting->GetPlayerState<APlayerState>() : nullptr;
 	const AAshenRelayPlayerState* RelayPlayerState = Exiting ? Exiting->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
 
+	if (APlayerController* ExitingPC = Cast<APlayerController>(Exiting))
+	{
+		ClearPendingRespawn(ExitingPC);
+	}
+
 	Super::Logout(Exiting);
 
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][Logout] World=%s Controller=%s PlayerId=%d PlayerSlot=%d Pawn=%s"),
@@ -101,6 +110,8 @@ bool AAshenRelayGameMode::RespawnPlayer(APlayerController* PlayerController)
 		return false;
 	}
 
+	ClearPendingRespawn(PlayerController);
+
 	const APlayerState* PlayerState = PlayerController->GetPlayerState<APlayerState>();
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][RespawnPlayer] World=%s Controller=%s PlayerId=%d CurrentPawn=%s"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(PlayerController), PlayerState->GetPlayerId(),
@@ -111,7 +122,8 @@ bool AAshenRelayGameMode::RespawnPlayer(APlayerController* PlayerController)
 	if (APawn* OldPawn = PlayerController->GetPawn())
 	{
 		// Respawn cleanup entry: PlayerState and its ASC survive, so this is where temporary combat state
-		// is cleared before the old avatar goes away. D01-02 cancels still-running abilities; D03 extends it.
+		// is cleared before the old avatar goes away. D03 applies the reviewed policy: keep long-term
+		// abilities/cooldowns, clear death/downed/control/combo and transient buffs, restore resources.
 		if (AAshenRelayPlayerState* RelayPlayerState = PlayerController->GetPlayerState<AAshenRelayPlayerState>())
 		{
 			RelayPlayerState->PrepareForRespawn(OldPawn);
@@ -130,6 +142,94 @@ bool AAshenRelayGameMode::RespawnPlayer(APlayerController* PlayerController)
 	}
 
 	return PlayerController->GetPawn() != nullptr;
+}
+
+void AAshenRelayGameMode::NotifyPlayerDied(APlayerController* PlayerController)
+{
+	if (!PlayerController || !HasAuthority())
+	{
+		return;
+	}
+
+	ClearPendingRespawn(PlayerController);
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	const float Delay = FMath::Max(0.1f, RespawnDelay);
+	FTimerHandle TimerHandle;
+	const TWeakObjectPtr<APlayerController> WeakController(PlayerController);
+	FTimerDelegate RespawnDelegate = FTimerDelegate::CreateWeakLambda(this, [this, WeakController]()
+	{
+		HandleScheduledRespawn(WeakController);
+	});
+	World->GetTimerManager().SetTimer(TimerHandle, RespawnDelegate, Delay, false);
+	PendingRespawnTimers.Add(WeakController, TimerHandle);
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][NotifyPlayerDied] World=%s Controller=%s RespawnDelay=%.2f"),
+		*GetPathNameSafe(World), *GetNameSafe(PlayerController), Delay);
+}
+
+void AAshenRelayGameMode::ClearPendingRespawn(APlayerController* PlayerController)
+{
+	if (!PlayerController)
+	{
+		return;
+	}
+
+	const TWeakObjectPtr<APlayerController> Key(PlayerController);
+	if (FTimerHandle* TimerHandle = PendingRespawnTimers.Find(Key))
+	{
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(*TimerHandle);
+		}
+		PendingRespawnTimers.Remove(Key);
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][ClearPendingRespawn] World=%s Controller=%s"),
+			*GetPathNameSafe(GetWorld()), *GetNameSafe(PlayerController));
+	}
+}
+
+void AAshenRelayGameMode::HandleScheduledRespawn(TWeakObjectPtr<APlayerController> WeakController)
+{
+	APlayerController* PlayerController = WeakController.Get();
+	if (!PlayerController)
+	{
+		PendingRespawnTimers.Remove(WeakController);
+		return;
+	}
+
+	PendingRespawnTimers.Remove(WeakController);
+	AAshenRelayPlayerState* RelayPlayerState = PlayerController->GetPlayerState<AAshenRelayPlayerState>();
+	if (!RelayPlayerState || !RelayPlayerState->IsDead())
+	{
+		return;
+	}
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][ScheduledRespawn] World=%s Controller=%s PlayerId=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(PlayerController), RelayPlayerState->GetPlayerId());
+	RespawnPlayer(PlayerController);
+}
+
+void AAshenRelayGameMode::BeginPlay()
+{
+	Super::BeginPlay();
+
+#if !UE_BUILD_SHIPPING
+	// External dedicated-server acceptance automation: only armed by the explicit -AshenD03Probe switch.
+	UWorld* World = GetWorld();
+	if (HasAuthority() && World && FParse::Param(FCommandLine::Get(), TEXT("AshenD03Probe")))
+	{
+		D03ProbeStage = 0;
+		D03ProbeElapsed = 0.f;
+		bD03ProbeAutoRespawnLogged = false;
+		World->GetTimerManager().SetTimer(D03ProbeTimer, this, &AAshenRelayGameMode::TickD03Probe, 0.25f, true);
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][D03Probe][Armed] World=%s"), *GetPathNameSafe(World));
+	}
+#endif
 }
 
 int32 AAshenRelayGameMode::FindFreePlayerSlot(const AAshenRelayPlayerState* IgnoredPlayerState) const
@@ -155,3 +255,209 @@ int32 AAshenRelayGameMode::FindFreePlayerSlot(const AAshenRelayPlayerState* Igno
 	}
 	return Slot;
 }
+
+#if !UE_BUILD_SHIPPING
+void AAshenRelayGameMode::CollectD03ProbePlayers(TArray<AAshenRelayPlayerState*>& OutStates, TArray<APawn*>& OutPawns) const
+{
+	OutStates.Reset();
+	OutPawns.Reset();
+
+	const AGameStateBase* CurrentGameState = GetGameState<AGameStateBase>();
+	if (!CurrentGameState)
+	{
+		return;
+	}
+
+	for (APlayerState* PlayerState : CurrentGameState->PlayerArray)
+	{
+		AAshenRelayPlayerState* RelayState = Cast<AAshenRelayPlayerState>(PlayerState);
+		APlayerController* Controller = RelayState ? Cast<APlayerController>(RelayState->GetOwner()) : nullptr;
+		APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+		if (RelayState && Pawn && RelayState->GetAbilitySystemComponent() && RelayState->GetGrantedAbilityCount() >= 1)
+		{
+			OutStates.Add(RelayState);
+			OutPawns.Add(Pawn);
+		}
+	}
+}
+
+void AAshenRelayGameMode::LogD03ProbeAttempt(const TCHAR* Action, int32 PlayerId, bool bResult, float Value)
+{
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][D03Probe][Attempt] Action=%s PlayerId=%d Result=%d Value=%.1f"),
+		Action, PlayerId, bResult ? 1 : 0, Value);
+}
+
+void AAshenRelayGameMode::TickD03Probe()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	TArray<AAshenRelayPlayerState*> States;
+	TArray<APawn*> Pawns;
+	CollectD03ProbePlayers(States, Pawns);
+	if (States.Num() < 2 || Pawns.Num() < 2)
+	{
+		return;
+	}
+
+	AAshenRelayPlayerState* S0 = States[0];
+	AAshenRelayPlayerState* S1 = States[1];
+
+	switch (D03ProbeStage)
+	{
+	case 0:
+	{
+		// Give every client time to finish local map entry and initial replication before the probe starts.
+		D03ProbeElapsed += 0.25f;
+		if (D03ProbeElapsed < 10.f)
+		{
+			return;
+		}
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][D03Probe][Stage] Name=LowCostSetup World=%s P0=%d P1=%d"),
+			*GetPathNameSafe(World), S0->GetPlayerId(), S1->GetPlayerId());
+		S0->SetStaminaForTest(10.f);
+		S1->SetStaminaForTest(10.f);
+		D03ProbeStage = 1;
+		return;
+	}
+	case 1:
+	{
+		const bool bLow0 = S0->ActivateStrikeForTest(Pawns[1]);
+		LogD03ProbeAttempt(TEXT("LowCostStrike"), S0->GetPlayerId(), bLow0, S0->GetStaminaValue());
+		const bool bLow1 = S1->ActivateStrikeForTest(Pawns[0]);
+		LogD03ProbeAttempt(TEXT("LowCostStrike"), S1->GetPlayerId(), bLow1, S1->GetStaminaValue());
+		S0->LogAbilitySystemState(TEXT("D03ProbeLowCost"));
+		S1->LogAbilitySystemState(TEXT("D03ProbeLowCost"));
+		S0->SetStaminaForTest(25.f);
+		S1->SetStaminaForTest(25.f);
+		D03ProbeStage = 2;
+		return;
+	}
+	case 2:
+	{
+		const bool bStrike0 = S0->ActivateStrikeForTest(Pawns[1]);
+		LogD03ProbeAttempt(TEXT("Strike"), S0->GetPlayerId(), bStrike0, S0->GetStrikeCooldownRemaining());
+		const bool bStrike1 = S1->ActivateStrikeForTest(Pawns[0]);
+		LogD03ProbeAttempt(TEXT("Strike"), S1->GetPlayerId(), bStrike1, S1->GetStrikeCooldownRemaining());
+		D03ProbeElapsed = 0.f;
+		D03ProbeStage = 3;
+		return;
+	}
+	case 3:
+	{
+		// Hold the 60-health window long enough for at least one replication update to reach both clients.
+		D03ProbeElapsed += 0.25f;
+		if (D03ProbeElapsed < 1.f)
+		{
+			return;
+		}
+		S0->LogAbilitySystemState(TEXT("D03ProbeStrike"));
+		S1->LogAbilitySystemState(TEXT("D03ProbeStrike"));
+		S0->SetStaminaForTest(50.f);
+		S1->SetStaminaForTest(50.f);
+
+		const bool bCooldown0 = S0->ActivateStrikeForTest(Pawns[1]);
+		LogD03ProbeAttempt(TEXT("CooldownStrike"), S0->GetPlayerId(), bCooldown0, S0->GetStrikeCooldownRemaining());
+		const bool bCooldown1 = S1->ActivateStrikeForTest(Pawns[0]);
+		LogD03ProbeAttempt(TEXT("CooldownStrike"), S1->GetPlayerId(), bCooldown1, S1->GetStrikeCooldownRemaining());
+
+		const bool bTemp0 = S0->ApplyTemporaryStateForTest();
+		LogD03ProbeAttempt(TEXT("TempState"), S0->GetPlayerId(), bTemp0, S0->GetMaxStaminaValue());
+		const bool bTemp1 = S1->ApplyTemporaryStateForTest();
+		LogD03ProbeAttempt(TEXT("TempState"), S1->GetPlayerId(), bTemp1, S1->GetMaxStaminaValue());
+
+		const bool bControl0 = S0->ActivateStrikeForTest(Pawns[1]);
+		LogD03ProbeAttempt(TEXT("ControlStrike"), S0->GetPlayerId(), bControl0, S0->GetStaminaValue());
+		const bool bControl1 = S1->ActivateStrikeForTest(Pawns[0]);
+		LogD03ProbeAttempt(TEXT("ControlStrike"), S1->GetPlayerId(), bControl1, S1->GetStaminaValue());
+
+		S0->LogAbilitySystemState(TEXT("D03ProbeTempState"));
+		S1->LogAbilitySystemState(TEXT("D03ProbeTempState"));
+
+		D03ProbeOldPawns[0] = Pawns[0];
+		D03ProbeOldPawns[1] = Pawns[1];
+		const bool bKill0 = S0->ApplyDamageToSelfForTest(200.f);
+		LogD03ProbeAttempt(TEXT("Kill"), S0->GetPlayerId(), bKill0, S0->GetHealthValue());
+		const bool bKill1 = S1->ApplyDamageToSelfForTest(200.f);
+		LogD03ProbeAttempt(TEXT("Kill"), S1->GetPlayerId(), bKill1, S1->GetHealthValue());
+		S0->LogAbilitySystemState(TEXT("D03ProbeDeath"));
+		S1->LogAbilitySystemState(TEXT("D03ProbeDeath"));
+
+		const bool bDeadDamage0 = S0->ApplyDamageToSelfForTest(10.f);
+		LogD03ProbeAttempt(TEXT("DeadDamage"), S0->GetPlayerId(), bDeadDamage0, S0->GetHealthValue());
+		const bool bDeadDamage1 = S1->ApplyDamageToSelfForTest(10.f);
+		LogD03ProbeAttempt(TEXT("DeadDamage"), S1->GetPlayerId(), bDeadDamage1, S1->GetHealthValue());
+		const bool bDeadStrike0 = S0->ActivateStrikeForTest(Pawns[1]);
+		LogD03ProbeAttempt(TEXT("DeadStrike"), S0->GetPlayerId(), bDeadStrike0, S0->GetStaminaValue());
+		const bool bDeadStrike1 = S1->ActivateStrikeForTest(Pawns[0]);
+		LogD03ProbeAttempt(TEXT("DeadStrike"), S1->GetPlayerId(), bDeadStrike1, S1->GetStaminaValue());
+
+		D03ProbeStage = 4;
+		D03ProbeElapsed = 0.f;
+		return;
+	}
+	case 4:
+	{
+		// Wait for the automatic respawn after death, log it once, then wait for the kept cooldown to expire.
+		if (Pawns[0] == D03ProbeOldPawns[0].Get() || Pawns[1] == D03ProbeOldPawns[1].Get())
+		{
+			return;
+		}
+		if (S0->IsDead() || S1->IsDead() || S0->GetHealthValue() < 99.9f || S1->GetHealthValue() < 99.9f)
+		{
+			return;
+		}
+		if (!bD03ProbeAutoRespawnLogged)
+		{
+			S0->LogAbilitySystemState(TEXT("D03ProbeAutoRespawn"));
+			S1->LogAbilitySystemState(TEXT("D03ProbeAutoRespawn"));
+			bD03ProbeAutoRespawnLogged = true;
+		}
+		// Wait until the cooldown effect is actually removed, not just nearly expired: GAS blocks
+		// activation for the entire time the cooldown effect is active.
+		if (S0->GetStrikeCooldownRemaining() > 0.f || S1->GetStrikeCooldownRemaining() > 0.f
+			|| S0->GetActiveEffectCount() > 0 || S1->GetActiveEffectCount() > 0)
+		{
+			return;
+		}
+
+		D03ProbeOldPawns[0] = Pawns[0];
+		D03ProbeOldPawns[1] = Pawns[1];
+		const bool bPost0 = S0->ActivateStrikeForTest(Pawns[1]);
+		LogD03ProbeAttempt(TEXT("PostRespawnStrike"), S0->GetPlayerId(), bPost0, S0->GetStrikeCooldownRemaining());
+		const bool bPost1 = S1->ActivateStrikeForTest(Pawns[0]);
+		LogD03ProbeAttempt(TEXT("PostRespawnStrike"), S1->GetPlayerId(), bPost1, S1->GetStrikeCooldownRemaining());
+		const bool bSecondKill0 = S0->ApplyDamageToSelfForTest(200.f);
+		LogD03ProbeAttempt(TEXT("SecondKill"), S0->GetPlayerId(), bSecondKill0, S0->GetHealthValue());
+		const bool bSecondKill1 = S1->ApplyDamageToSelfForTest(200.f);
+		LogD03ProbeAttempt(TEXT("SecondKill"), S1->GetPlayerId(), bSecondKill1, S1->GetHealthValue());
+		S0->LogAbilitySystemState(TEXT("D03ProbeSecondDeath"));
+		S1->LogAbilitySystemState(TEXT("D03ProbeSecondDeath"));
+		D03ProbeStage = 5;
+		return;
+	}
+	case 5:
+	{
+		if (Pawns[0] == D03ProbeOldPawns[0].Get() || Pawns[1] == D03ProbeOldPawns[1].Get())
+		{
+			return;
+		}
+		if (S0->IsDead() || S1->IsDead() || S0->GetHealthValue() < 99.9f || S1->GetHealthValue() < 99.9f)
+		{
+			return;
+		}
+		S0->LogAbilitySystemState(TEXT("D03ProbeCooldownRespawn"));
+		S1->LogAbilitySystemState(TEXT("D03ProbeCooldownRespawn"));
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][D03Probe][Complete] World=%s"), *GetPathNameSafe(World));
+		World->GetTimerManager().ClearTimer(D03ProbeTimer);
+		D03ProbeStage = 6;
+		return;
+	}
+	default:
+		return;
+	}
+}
+#endif

@@ -2,6 +2,8 @@
 
 #include "AshenRelayAttributeSet.h"
 #include "AshenRelay.h"
+#include "AshenRelayGameplayTags.h"
+#include "GameplayEffectExtension.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Net/UnrealNetwork.h"
@@ -24,11 +26,11 @@ namespace
 
 UAshenRelayAttributeSet::UAshenRelayAttributeSet()
 {
-	// Placeholder starting values for D01-02. D03 replaces this with data-driven initialization and rules.
-	InitHealth(100.f);
-	InitMaxHealth(100.f);
-	InitStamina(100.f);
-	InitMaxStamina(100.f);
+	InitHealth(DefaultMaxHealth);
+	InitMaxHealth(DefaultMaxHealth);
+	InitStamina(DefaultMaxStamina);
+	InitMaxStamina(DefaultMaxStamina);
+	InitIncomingDamage(0.f);
 }
 
 void UAshenRelayAttributeSet::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -41,6 +43,77 @@ void UAshenRelayAttributeSet::GetLifetimeReplicatedProps(TArray<FLifetimePropert
 	DOREPLIFETIME_CONDITION_NOTIFY(UAshenRelayAttributeSet, MaxHealth, COND_None, REPNOTIFY_Always);
 	DOREPLIFETIME_CONDITION_NOTIFY(UAshenRelayAttributeSet, Stamina, COND_None, REPNOTIFY_Always);
 	DOREPLIFETIME_CONDITION_NOTIFY(UAshenRelayAttributeSet, MaxStamina, COND_None, REPNOTIFY_Always);
+}
+
+void UAshenRelayAttributeSet::PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue)
+{
+	if (Attribute == GetHealthAttribute())
+	{
+		NewValue = FMath::Clamp(NewValue, 0.f, FMath::Max(0.f, GetMaxHealth()));
+	}
+	else if (Attribute == GetStaminaAttribute())
+	{
+		NewValue = FMath::Clamp(NewValue, 0.f, FMath::Max(0.f, GetMaxStamina()));
+	}
+	else if (Attribute == GetMaxHealthAttribute() || Attribute == GetMaxStaminaAttribute())
+	{
+		NewValue = FMath::Max(0.f, NewValue);
+	}
+	else if (Attribute == GetIncomingDamageAttribute())
+	{
+		NewValue = FMath::Max(0.f, NewValue);
+	}
+}
+
+void UAshenRelayAttributeSet::PostAttributeChange(const FGameplayAttribute& Attribute, float OldValue, float NewValue)
+{
+	// Keep current resources within their maxima if a max attribute is lowered by an effect. Setting Health/Stamina
+	// here only triggers their own PostAttributeChange, so there is no recursion.
+	if (Attribute == GetMaxHealthAttribute() && GetHealth() > NewValue)
+	{
+		SetHealth(FMath::Max(0.f, NewValue));
+	}
+	else if (Attribute == GetMaxStaminaAttribute() && GetStamina() > NewValue)
+	{
+		SetStamina(FMath::Max(0.f, NewValue));
+	}
+
+	if (Attribute == GetHealthAttribute() || Attribute == GetStaminaAttribute()
+		|| Attribute == GetMaxHealthAttribute() || Attribute == GetMaxStaminaAttribute())
+	{
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][UAshenRelayAttributeSet][PostAttributeChange] World=%s Owner=%s Attribute=%s Old=%.1f New=%.1f"),
+			*DescribeAttributeWorld(this), *DescribeAttributeOwner(this), *Attribute.GetName(), OldValue, NewValue);
+	}
+}
+
+void UAshenRelayAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallbackData& Data)
+{
+	if (Data.EvaluatedData.Attribute != GetIncomingDamageAttribute())
+	{
+		return;
+	}
+
+	const float LocalDamage = FMath::Max(0.f, GetIncomingDamage());
+	SetIncomingDamage(0.f);
+
+	if (LocalDamage <= 0.f)
+	{
+		return;
+	}
+
+	const float OldHealth = GetHealth();
+	const float NewHealth = FMath::Clamp(OldHealth - LocalDamage, 0.f, FMath::Max(0.f, GetMaxHealth()));
+	SetHealth(NewHealth);
+
+	const AActor* SourceActor = Data.EffectSpec.GetContext().GetInstigator();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][UAshenRelayAttributeSet][DamageApplied] World=%s Owner=%s Source=%s Damage=%.1f OldHealth=%.1f NewHealth=%.1f"),
+		*DescribeAttributeWorld(this), *DescribeAttributeOwner(this), *GetNameSafe(SourceActor), LocalDamage, OldHealth, NewHealth);
+
+	if (NewHealth <= 0.f)
+	{
+		// Only the server executes GameplayEffects, so this notification never runs on clients.
+		OnHealthDepleted.Broadcast();
+	}
 }
 
 void UAshenRelayAttributeSet::OnRep_Health(const FGameplayAttributeData& OldHealth)

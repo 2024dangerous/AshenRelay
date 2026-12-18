@@ -40,6 +40,17 @@ def optional_call(obj, method):
         return None
 
 
+def read_bool(obj, name):
+    """Read a Blueprint bool that Python may expose as a property (e.g. is_dead from bIsDead) or a function."""
+    value = getattr(obj, name, None)
+    if callable(value):
+        try:
+            return bool(value())
+        except Exception:
+            return None
+    return None if value is None else bool(value)
+
+
 def snapshot():
     result = {}
     for world in unreal.EditorLevelLibrary.get_pie_worlds(True):
@@ -78,6 +89,11 @@ def snapshot():
                          "max_health": optional_call(state, "get_max_health_value"),
                          "stamina": optional_call(state, "get_stamina_value"),
                          "max_stamina": optional_call(state, "get_max_stamina_value"),
+                         "dead": read_bool(state, "is_dead"),
+                         "dead_tag": optional_call(state, "has_dead_tag"),
+                         "temp_tags": optional_call(state, "get_temporary_state_tag_count"),
+                         "cooldown_remaining": optional_call(state, "get_strike_cooldown_remaining"),
+                         "active_effects": optional_call(state, "get_active_effect_count"),
                          "role": str(pawn.get_local_role()), "position": xyz(pawn.get_actor_location()),
                          "velocity": xyz(pawn.get_velocity())})
         result[world.get_path_name()] = rows
@@ -164,34 +180,101 @@ def server_pie_player_states():
         if unreal.GameplayStatics.get_game_mode(world) is None:
             continue
         for state in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.PlayerState):
-            if hasattr(state, "activate_starter_ability_for_test"):
+            if hasattr(state, "get_strike_cooldown_remaining"):
                 yield world, state
 
 
-def activate_starter_abilities():
-    """D01-02 probe: activate the granted starter ability once per server PlayerState."""
-    results = []
-    for world, state in server_pie_player_states():
-        before = state.get_ability_activated_callback_count()
-        activated = state.activate_starter_ability_for_test()
-        results.append({"world": world.get_path_name(), "player_id": state.player_id,
-                        "activated": bool(activated), "before": before,
-                        "after": state.get_ability_activated_callback_count()})
-    if not results:
+def state_summary(state):
+    return {"player_id": state.player_id,
+            "dead": bool(read_bool(state, "is_dead")),
+            "dead_tag": bool(state.has_dead_tag()),
+            "temp_tags": state.get_temporary_state_tag_count(),
+            "cooldown_remaining": state.get_strike_cooldown_remaining(),
+            "active_effects": state.get_active_effect_count(),
+            "health": state.get_health_value(),
+            "max_health": state.get_max_health_value(),
+            "stamina": state.get_stamina_value(),
+            "max_stamina": state.get_max_stamina_value()}
+
+
+def server_state_entries():
+    entries = list(server_pie_player_states())
+    if not entries:
         raise RuntimeError("No AshenRelay PlayerState found on the PIE server")
+    return entries
+
+
+def find_pawn_for_state(world, state):
+    for pawn in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Character):
+        owner_state = pawn.player_state
+        if owner_state is not None and owner_state.get_path_name() == state.get_path_name():
+            return pawn
+    return None
+
+
+def activate_strike_abilities():
+    """D03 probe: activate the strike ability once per server PlayerState against the other player's pawn."""
+    entries = server_state_entries()
+    if len(entries) != 2:
+        raise RuntimeError("Strike probe requires two server players")
+    results = []
+    for index, (world, state) in enumerate(entries):
+        other_world, other_state = entries[(index + 1) % len(entries)]
+        target = find_pawn_for_state(world, other_state)
+        before = state.get_ability_activated_callback_count()
+        activated = state.activate_strike_for_test(target)
+        row = {"world": world.get_path_name(),
+               "target": target.get_path_name() if target else None,
+               "activated": bool(activated), "before": before,
+               "after": state.get_ability_activated_callback_count()}
+        row.update(state_summary(state))
+        results.append(row)
     return results
 
 
 def set_probe_health(health):
     """D01-02 probe: set Health on each server PlayerState to verify attribute replication + RepNotify."""
     results = []
-    for world, state in server_pie_player_states():
+    for world, state in server_state_entries():
         before = state.get_health_value()
         changed = state.set_health_for_test(health)
-        results.append({"world": world.get_path_name(), "player_id": state.player_id,
-                        "ok": bool(changed), "before": before, "after": state.get_health_value()})
-    if not results:
-        raise RuntimeError("No AshenRelay PlayerState found on the PIE server")
+        row = {"world": world.get_path_name(), "ok": bool(changed), "before": before}
+        row.update(state_summary(state))
+        results.append(row)
+    return results
+
+
+def set_probe_stamina(stamina):
+    """D03 probe: set Stamina on each server PlayerState to verify cost checks and replication."""
+    results = []
+    for world, state in server_state_entries():
+        before = state.get_stamina_value()
+        changed = state.set_stamina_for_test(stamina)
+        row = {"world": world.get_path_name(), "ok": bool(changed), "before": before}
+        row.update(state_summary(state))
+        results.append(row)
+    return results
+
+
+def apply_probe_damage(amount):
+    """D03 probe: apply damage to each server PlayerState through the GameplayEffect pipeline."""
+    results = []
+    for world, state in server_state_entries():
+        applied = state.apply_damage_to_self_for_test(amount)
+        row = {"world": world.get_path_name(), "applied": bool(applied)}
+        row.update(state_summary(state))
+        results.append(row)
+    return results
+
+
+def apply_probe_temp_state():
+    """D03 probe: apply Downed/Stunned/Combo tags and a temporary MaxStamina buff on each server PlayerState."""
+    results = []
+    for world, state in server_state_entries():
+        applied = state.apply_temporary_state_for_test()
+        row = {"world": world.get_path_name(), "applied": bool(applied)}
+        row.update(state_summary(state))
+        results.append(row)
     return results
 
 
@@ -629,9 +712,15 @@ def execute(name, args):
     if name == "pie_respawn":
         return respawn_pie_players(args["source"])
     if name == "pie_asc_activate":
-        return activate_starter_abilities()
+        return activate_strike_abilities()
     if name == "pie_asc_health":
         return set_probe_health(float(args["health"]))
+    if name == "pie_asc_stamina":
+        return set_probe_stamina(float(args["stamina"]))
+    if name == "pie_asc_damage":
+        return apply_probe_damage(float(args["amount"]))
+    if name == "pie_asc_temp_state":
+        return apply_probe_temp_state()
     if name in ashen_commands.GAMEPLAY_COMMANDS:
         return ashen_gameplay.execute(name, args, execute)
     if name in ashen_commands.FX_COMMANDS:
