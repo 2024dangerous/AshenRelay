@@ -16,13 +16,13 @@ const UAshenRelayAttributeSet* UAshenRelayCombatStatics::GetAttributeSet(UAbilit
 
 bool UAshenRelayCombatStatics::ApplyDamage(UAbilitySystemComponent* SourceASC, UAbilitySystemComponent* TargetASC, float Amount)
 {
-	if (!TargetASC || Amount <= 0.f)
+	if (!IsValid(TargetASC) || !FMath::IsFinite(Amount) || Amount <= 0.f)
 	{
 		return false;
 	}
 
 	AActor* TargetOwner = TargetASC->GetOwnerActor();
-	if (!TargetOwner || !TargetOwner->HasAuthority())
+	if (!IsValid(TargetOwner) || !TargetOwner->HasAuthority())
 	{
 		return false;
 	}
@@ -39,7 +39,13 @@ bool UAshenRelayCombatStatics::ApplyDamage(UAbilitySystemComponent* SourceASC, U
 		SourceASC = TargetASC;
 	}
 
-	AActor* SourceOwner = SourceASC->GetOwnerActor();
+	AActor* SourceOwner = IsValid(SourceASC) ? SourceASC->GetOwnerActor() : nullptr;
+	const UAshenRelayAttributeSet* AttributeSet = GetAttributeSet(TargetASC);
+	if (!IsValid(SourceOwner) || !SourceOwner->HasAuthority() || SourceOwner->GetWorld() != TargetOwner->GetWorld()
+		|| !AttributeSet || !(AttributeSet->GetHealth() > 0.f))
+	{
+		return false;
+	}
 	FGameplayEffectContextHandle Context = SourceASC->MakeEffectContext();
 	Context.AddInstigator(SourceOwner, SourceOwner);
 
@@ -51,13 +57,12 @@ bool UAshenRelayCombatStatics::ApplyDamage(UAbilitySystemComponent* SourceASC, U
 
 	SpecHandle.Data->SetSetByCallerMagnitude(AshenRelayGameplayTags::Data_Damage, Amount);
 
-	const UAshenRelayAttributeSet* AttributeSet = GetAttributeSet(TargetASC);
-	const float HealthBefore = AttributeSet ? AttributeSet->GetHealth() : 0.f;
+	const float HealthBefore = AttributeSet->GetHealth();
 
 	SourceASC->ApplyGameplayEffectSpecToTarget(*SpecHandle.Data, TargetASC);
 
-	const float HealthAfter = AttributeSet ? AttributeSet->GetHealth() : 0.f;
+	const float HealthAfter = AttributeSet->GetHealth();
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][UAshenRelayCombatStatics][ApplyDamage] World=%s Source=%s Target=%s Amount=%.1f HealthBefore=%.1f HealthAfter=%.1f"),
 		*GetPathNameSafe(TargetOwner->GetWorld()), *GetNameSafe(SourceOwner), *GetNameSafe(TargetOwner), Amount, HealthBefore, HealthAfter);
-	return true;
+	return HealthAfter < HealthBefore;
 }

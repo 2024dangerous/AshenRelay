@@ -12,7 +12,7 @@ def execute(name, query):
     playing = level.is_in_play_in_editor()
     import ashen_commands
     if name in ashen_commands.COMMANDS:
-        if playing and name not in ("pie_snapshot", "dirty_packages", "pie_respawn", "pie_asc_activate", "pie_asc_health", "pie_asc_stamina", "pie_asc_damage", "pie_asc_temp_state"):
+        if playing and name not in ("pie_snapshot", "pie_action", "dirty_packages", "pie_respawn", "pie_asc_activate", "pie_asc_health", "pie_asc_stamina", "pie_asc_damage", "pie_asc_temp_state", "pie_hud", "pie_frame_stats", "pie_screenshot", "pie_record"):
             raise RuntimeError("End PIE before editing")
         import ashen_editor
         return ashen_editor.execute(name, query)
@@ -22,7 +22,8 @@ def execute(name, query):
         import ashen_blueprints
         return ashen_blueprints.execute(name, query)
     if name == "status":
-        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        # GetEditorWorld rejects calls while playing. Verify the map again after stop.
+        world = None if playing else unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
         return {"map": world.get_path_name() if world else None, "playing": playing,
                 "selected": [] if playing else [a.get_path_name() for a in actors.get_selected_level_actors()][:100]}
     if name == "play" and not playing:

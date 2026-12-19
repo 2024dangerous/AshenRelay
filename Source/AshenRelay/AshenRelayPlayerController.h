@@ -72,18 +72,32 @@ public:
 
 	/**
 	 *  Development console command (Exec): "AshenRespawn" in a client console asks the server to respawn
-	 *  that player through AAshenRelayGameMode::RespawnPlayer. Useful for D01 testing until death flow exists.
+	 *  a living pawn only on non-shipping servers started with -AshenAllowManualRespawn.
 	 */
 	UFUNCTION(Exec)
 	void AshenRespawn();
+
+	/**
+	 *  Development console command (Exec) for PIE: "AshenBoss" in the client console asks the server to
+	 *  spawn a Boss in front of that player's pawn. Editor PIE only; ignored in packaged builds.
+	 */
+	UFUNCTION(Exec)
+	void AshenBoss();
 
 private:
 	/** Reliable client -> server request. The server validates ownership by using the sending controller. */
 	UFUNCTION(Server, Reliable)
 	void ServerAshenRespawn();
 
+	/** Reliable client -> server dev spawn request; server uses this controller's authoritative pawn (PIE only). */
+	UFUNCTION(Server, Reliable)
+	void ServerAshenBoss();
+
 	/** Runs on the next tick, outside any editor scripting guard, and sends ServerAshenRespawn. */
 	void SendRespawnRequest();
+
+	/** Runs on the next tick, outside any editor scripting guard, and sends ServerAshenBoss. */
+	void SendBossRequest();
 
 	// -AshenNetProbe state (command-line dev switch; unused in normal play and shipping builds).
 	int32 NetProbeStage = 0;

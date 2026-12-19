@@ -20,7 +20,7 @@ UAshenRelayStrikeAbility::UAshenRelayStrikeAbility()
 	CostGameplayEffectClass = UAshenRelayStrikeCostEffect::StaticClass();
 	CooldownGameplayEffectClass = UAshenRelayStrikeCooldownEffect::StaticClass();
 
-	AbilityTags.AddTag(AshenRelayGameplayTags::Ability_Strike);
+	SetAssetTags(FGameplayTagContainer(AshenRelayGameplayTags::Ability_Strike));
 	ActivationBlockedTags.AddTag(AshenRelayGameplayTags::State_Dead);
 	ActivationBlockedTags.AddTag(AshenRelayGameplayTags::State_Downed);
 	ActivationBlockedTags.AddTag(AshenRelayGameplayTags::State_Control_Stunned);
@@ -57,7 +57,8 @@ void UAshenRelayStrikeAbility::ActivateAbility(const FGameplayAbilitySpecHandle 
 	AActor* TargetActor = TriggerEventData ? const_cast<AActor*>(TriggerEventData->Target.Get()) : nullptr;
 
 	const UAshenRelayAttributeSet* SourceAttributes = UAshenRelayCombatStatics::GetAttributeSet(SourceASC);
-	UAbilitySystemComponent* TargetASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(TargetActor);
+	UAbilitySystemComponent* TargetASC = IsValid(TargetActor) ? UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(TargetActor) : nullptr;
+	const UAshenRelayAttributeSet* TargetAttributes = UAshenRelayCombatStatics::GetAttributeSet(TargetASC);
 
 	auto Reject = [&](const TCHAR* Reason)
 	{
@@ -67,7 +68,9 @@ void UAshenRelayStrikeAbility::ActivateAbility(const FGameplayAbilitySpecHandle 
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 	};
 
-	if (!AvatarActor || !SourceASC || !TargetActor || !TargetASC || TargetActor == AvatarActor || !AvatarActor->HasAuthority())
+	if (!AvatarActor || !SourceASC || !TargetASC || TargetActor == AvatarActor || SourceASC == TargetASC
+		|| !AvatarActor->HasAuthority() || !TargetAttributes || !(TargetAttributes->GetHealth() > 0.f)
+		|| !FMath::IsFinite(DamageAmount) || DamageAmount <= 0.f)
 	{
 		Reject(TEXT("InvalidTargetOrAuthority"));
 		return;
@@ -95,7 +98,6 @@ void UAshenRelayStrikeAbility::ActivateAbility(const FGameplayAbilitySpecHandle 
 	}
 
 	const bool bApplied = UAshenRelayCombatStatics::ApplyDamage(SourceASC, TargetASC, DamageAmount);
-	const UAshenRelayAttributeSet* TargetAttributes = UAshenRelayCombatStatics::GetAttributeSet(TargetASC);
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][UAshenRelayStrikeAbility][Activated] World=%s Source=%s Target=%s Damage=%.1f Applied=%d SourceStamina=%.1f TargetHealth=%.1f"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(AvatarActor), *GetNameSafe(TargetActor), DamageAmount, bApplied ? 1 : 0,
 		SourceAttributes ? SourceAttributes->GetStamina() : 0.f, TargetAttributes ? TargetAttributes->GetHealth() : 0.f);

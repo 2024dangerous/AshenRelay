@@ -15,6 +15,13 @@ from ashen_reload import ModuleSet
 modules = ModuleSet(lambda message: print("[AshenMCP] " + message, file=sys.stderr, flush=True))
 QUEUE = ROOT / "Saved" / "AshenMCP" / "v1_1"
 TOOLS = {
+    "pie_test_demo": "D08: capture clean client viewport screenshots (baseline, Boss warning, co-op break, phase 2, victory) and a PNG frame sequence during one scripted two-client Boss fight, then stop and verify restoration.",
+    "pie_test_battle": "D07: run two consecutive complete Boss battles in one clean two-client PIE session, verifying client HUD snapshots, game frame timing, ping and cross-world position deltas, then stop and verify restoration.",
+    "pie_test_break": "Run three clean three-world PIE rounds for D06 co-op break: interrupt a Boss warning with both players, one-player failure, downed-contributor interruption, damage window and recovery.",
+    "pie_test_boss": "Run two clean three-world PIE rounds for Boss threat, attacks, warnings, phase shift, death, retreat and cover.",
+    "pie_test_enemy": "Run D05 three-world chase, damage, phase, death and retarget checks on clean L_ProvingGround.",
+    "pie_test_actions": "Run two-client move, dodge, camera isolation and repeated melee checks on L_ProvingGround, then stop PIE.",
+    "pie_test_combo": "Check D04 buffered attacks, finisher, dodge interruption and client reactions in clean two-client PIE.",
     "pie_check": "Check an active in-process pair against server player IDs, roles and position deltas.",
     "pie_test_pair": "Start PIE with current settings on a clean map, require two matching snapshots of two clients and one server, then stop and verify restoration.",
     "pie_test_respawn": "Start a clean pair PIE, verify ASC identity/avatar/interface/grant/delegate, D03 strike cost/cooldown/damage, death replication and auto respawn, temporary-state cleanup and cooldown retention across auto/client/server respawns, then stop and verify restoration. Covers D01-01, D01-02 and D03 acceptance.",
@@ -40,6 +47,18 @@ def schema(name):
         "required": ["query"] if name == "select_actor" else []}}
 
 
+def queue_io(operation):
+    # Windows can briefly deny access to a newly renamed response. Never replay
+    # the command itself: it may already have mutated the PIE world.
+    for attempt in range(6):
+        try:
+            return operation()
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def editor_call(name, query):
     QUEUE.mkdir(parents=True, exist_ok=True)
     key = uuid.uuid4().hex
@@ -55,7 +74,7 @@ def editor_call(name, query):
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             if reply.exists():
-                result = json.loads(reply.read_bytes())
+                result = json.loads(queue_io(reply.read_bytes))
                 if "error" in result:
                     raise RuntimeError(result["error"])
                 return result["data"]
@@ -63,7 +82,7 @@ def editor_call(name, query):
         raise TimeoutError("Editor unavailable or busy. Open AshenRelay and check [AshenMCP]. Check state before retrying.")
     finally:
         for path in (request, temp, reply):
-            path.unlink(missing_ok=True)
+            queue_io(lambda: path.unlink(missing_ok=True))
 
 
 def test_suite(folder, budget_ms):
@@ -101,6 +120,20 @@ def call(name, args):
         return diagnostics.network_report(editor_call("pie_snapshot", {}))
     if name == "pie_test_pair":
         return diagnostics.test_pair(editor_call)
+    if name == "pie_test_actions":
+        return diagnostics.test_actions(editor_call)
+    if name == "pie_test_combo":
+        return diagnostics.test_actions(editor_call, combo=True)
+    if name == "pie_test_enemy":
+        return diagnostics.test_actions(editor_call, enemy=True)
+    if name == "pie_test_boss":
+        return diagnostics.test_boss(editor_call)
+    if name == "pie_test_break":
+        return diagnostics.test_break(editor_call)
+    if name == "pie_test_battle":
+        return diagnostics.test_battle(editor_call)
+    if name == "pie_test_demo":
+        return diagnostics.test_demo(editor_call)
     if name == "pie_test_respawn":
         return diagnostics.test_respawn(editor_call)
     if name == "asset_sizes":
@@ -147,7 +180,7 @@ def handle(message):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in versions else versions[-1],
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.14"}}
+                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.21"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

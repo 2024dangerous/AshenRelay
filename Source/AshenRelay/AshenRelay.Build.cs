@@ -24,7 +24,7 @@ public class AshenRelay : ModuleRules
 			"Slate"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { });
+		PrivateDependencyModuleNames.AddRange(new string[] { "PhysicsCore" });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"AshenRelay",

@@ -14,6 +14,7 @@
 	GAMEPLAYATTRIBUTE_VALUE_INITTER(PropertyName)
 
 DECLARE_MULTICAST_DELEGATE(FOnAshenRelayHealthDepleted);
+DECLARE_MULTICAST_DELEGATE_TwoParams(FOnRelayDamageResolved, AActor*, float);
 
 /**
  *  Player attribute set owned by AAshenRelayPlayerState's AbilitySystemComponent.
@@ -54,8 +55,9 @@ public:
 	FGameplayAttributeData IncomingDamage;
 	ASHENRELAY_ATTRIBUTE_ACCESSORS(UAshenRelayAttributeSet, IncomingDamage)
 
-	/** Server-side notification when Health reaches zero through the damage GameplayEffect pipeline. */
+	/** Server-side notification on a positive-to-zero Health transition. */
 	FOnAshenRelayHealthDepleted OnHealthDepleted;
+	FOnRelayDamageResolved OnDamageResolved;
 
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 

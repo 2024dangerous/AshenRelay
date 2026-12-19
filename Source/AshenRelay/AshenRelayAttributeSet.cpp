@@ -67,6 +67,16 @@ void UAshenRelayAttributeSet::PreAttributeChange(const FGameplayAttribute& Attri
 
 void UAshenRelayAttributeSet::PostAttributeChange(const FGameplayAttribute& Attribute, float OldValue, float NewValue)
 {
+	// Damage, direct base writes and max-health clamps all converge here.
+	if (Attribute == GetHealthAttribute() && OldValue > 0.f && NewValue <= 0.f)
+	{
+		const auto* ASC = GetOwningAbilitySystemComponent();
+		const AActor* Owner = ASC ? ASC->GetOwnerActor() : nullptr;
+		if (Owner && Owner->HasAuthority())
+		{
+			OnHealthDepleted.Broadcast();
+		}
+	}
 	// Keep current resources within their maxima if a max attribute is lowered by an effect. Setting Health/Stamina
 	// here only triggers their own PostAttributeChange, so there is no recursion.
 	if (Attribute == GetMaxHealthAttribute() && GetHealth() > NewValue)
@@ -105,15 +115,13 @@ void UAshenRelayAttributeSet::PostGameplayEffectExecute(const FGameplayEffectMod
 	const float NewHealth = FMath::Clamp(OldHealth - LocalDamage, 0.f, FMath::Max(0.f, GetMaxHealth()));
 	SetHealth(NewHealth);
 
-	const AActor* SourceActor = Data.EffectSpec.GetContext().GetInstigator();
+	AActor* SourceActor = Data.EffectSpec.GetContext().GetInstigator();
+	if (OldHealth > GetHealth())
+	{
+		OnDamageResolved.Broadcast(SourceActor, OldHealth - GetHealth());
+	}
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][UAshenRelayAttributeSet][DamageApplied] World=%s Owner=%s Source=%s Damage=%.1f OldHealth=%.1f NewHealth=%.1f"),
 		*DescribeAttributeWorld(this), *DescribeAttributeOwner(this), *GetNameSafe(SourceActor), LocalDamage, OldHealth, NewHealth);
-
-	if (NewHealth <= 0.f)
-	{
-		// Only the server executes GameplayEffects, so this notification never runs on clients.
-		OnHealthDepleted.Broadcast();
-	}
 }
 
 void UAshenRelayAttributeSet::OnRep_Health(const FGameplayAttributeData& OldHealth)

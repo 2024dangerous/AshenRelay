@@ -281,6 +281,14 @@ COMMANDS = {
     "level_create": ("Create and open a new map at an unused path. Requires clean editor.", {"path":PATH}),
     "level_open": ("Open an existing map. Requires clean editor.", {"path":PATH}),
     "pie_snapshot": ("Read player IDs, network roles, positions and velocities per PIE world.", {}),
+    "pie_action": ("PIE only. Queue one owning-client action by slot, spawn one server fixture, or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include max health, stamina, dead.",
+                   {"slot":{"type":"integer","minimum":0,"maximum":1},
+                    "action":{"type":"string","enum":["read","move","dodge","lock","cycle","attack","target","combo","cancel","enemy","defeat_player","boss","boss_cover","retreat"]}}),
+    "pie_hud": ("PIE only. Read the last rendered local-client HUD snapshot per PIE world: player/teammate health and stamina, Boss bar, warning, break state, frame timing and ping.", {}),
+    "pie_screenshot": ("PIE only. Request one PNG of each selected client's game viewport render target on its next rendered frame (Canvas HUD included, no editor chrome). Files are written under Saved/Screenshots/WindowsEditor with the client slot in the name; poll for the file.", {}),
+    "pie_record": ("PIE only. Start a fixed-length PNG sequence of one client's game viewport render target (HUD included, no editor chrome) under Saved/Screenshots/Sequence/<name>/<name>_0000.png... Previous frames for that name are removed first. Poll for the last file to know it finished.",
+                   {"slot":{"type":"integer","minimum":0,"maximum":1},"name":{"type":"string","pattern":r"^[A-Za-z0-9_-]{1,32}$"}}),
+    "pie_frame_stats": ("PIE only. Read per-world GameState frame timing (avg/p95/max ms, FPS, slow frames). Optionally reset the rolling window first.", {}),
     "pie_respawn": ("Ask PIE players to respawn through AshenRespawn. source=server calls the server controllers; source=client calls each owning client controller through the Server RPC.", {"source":{"type":"string","enum":["server","client"]}}),
     "pie_asc_activate": ("D03 probe: activate the strike ability on each server PlayerState in PIE against the other player's pawn.", {}),
     "pie_asc_health": ("D01-02 probe: set Health on each server PlayerState in PIE to check attribute replication and RepNotify.", {"health":{"type":"number","minimum":0,"maximum":100000}}),
@@ -317,6 +325,16 @@ def spec(name):
         props.update(x=NUM,y=NUM,z=NUM,negate_x=BOOL,negate_y=BOOL,negate_z=BOOL,
                      order={"type":"string","enum":["YXZ","ZYX","XZY","YZX","ZXY"]},
                      lower=UNIT,upper=UNIT,dead_zone={"type":"string","enum":["axial","radial","unscaled_radial"]})
+    if name == "pie_frame_stats":
+        props["reset"] = {"type":"boolean", "description":"Clear the rolling sample window before reading."}
+    if name == "pie_screenshot":
+        props["slot"] = {"type":"integer", "minimum":0, "maximum":1,
+                         "description":"Capture only the client whose local player has this player slot."}
+        props["name"] = {"type":"string", "pattern":r"^[A-Za-z0-9_-]{1,64}$",
+                         "description":"File name prefix without slot; <name>_slot<N>.png. Omit for an unused AshenRelay_<index>_slot<N>.png."}
+    if name == "pie_record":
+        props["interval"] = {"type":"number", "minimum":0.05, "maximum":5, "description":"Seconds between frames (default 0.15)."}
+        props["frames"] = {"type":"integer", "minimum":1, "maximum":600, "description":"Number of PNG frames to capture (default 60)."}
     return {"name":name, "description":description, "inputSchema":{
         "type":"object", "properties":props, "required":list(fields), "additionalProperties":False}}
 

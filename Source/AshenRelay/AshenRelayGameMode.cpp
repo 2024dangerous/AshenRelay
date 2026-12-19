@@ -3,9 +3,13 @@
 #include "AshenRelayGameMode.h"
 #include "AshenRelay.h"
 #include "AshenRelayCharacter.h"
+#include "AshenRelayEnemy.h"
+#include "AshenRelayBoss.h"
 #include "AshenRelayGameState.h"
 #include "AshenRelayPlayerController.h"
 #include "AshenRelayPlayerState.h"
+#include "AbilitySystemComponent.h"
+#include "AshenRelayGameplayTags.h"
 #include "Engine/World.h"
 #include "GameFramework/GameStateBase.h"
 #include "Misc/CommandLine.h"
@@ -94,6 +98,18 @@ void AAshenRelayGameMode::RestartPlayer(AController* NewPlayer)
 
 	Super::RestartPlayer(NewPlayer);
 
+	if (!bEncounterStarted && NewPlayer && NewPlayer->IsPlayerController() && NewPlayer->GetPawn())
+	{
+		if (FParse::Param(FCommandLine::Get(), TEXT("AshenBoss")))
+		{
+			bEncounterStarted = AAshenRelayBoss::SpawnEncounter(NewPlayer->GetPawn()) != nullptr;
+		}
+		else if (FParse::Param(FCommandLine::Get(), TEXT("AshenEncounter")))
+		{
+			bEncounterStarted = AAshenRelayEnemy::SpawnFacing(NewPlayer->GetPawn()) != nullptr;
+		}
+	}
+
 	const APawn* Pawn = NewPlayer ? NewPlayer->GetPawn() : nullptr;
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][RestartPlayer][End] World=%s Controller=%s PlayerId=%d PlayerSlot=%d Pawn=%s PawnClass=%s LocalRole=%s"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(NewPlayer),
@@ -105,43 +121,68 @@ void AAshenRelayGameMode::RestartPlayer(AController* NewPlayer)
 
 bool AAshenRelayGameMode::RespawnPlayer(APlayerController* PlayerController)
 {
-	if (!PlayerController || !PlayerController->GetPlayerState<APlayerState>())
+	if (!HasAuthority() || !IsValid(PlayerController))
+	{
+		return false;
+	}
+
+	AAshenRelayPlayerState* RelayPlayerState = PlayerController->GetPlayerState<AAshenRelayPlayerState>();
+	if (!IsValid(RelayPlayerState))
 	{
 		return false;
 	}
 
 	ClearPendingRespawn(PlayerController);
 
-	const APlayerState* PlayerState = PlayerController->GetPlayerState<APlayerState>();
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][RespawnPlayer] World=%s Controller=%s PlayerId=%d CurrentPawn=%s"),
-		*GetPathNameSafe(GetWorld()), *GetNameSafe(PlayerController), PlayerState->GetPlayerId(),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(PlayerController), RelayPlayerState->GetPlayerId(),
 		*GetNameSafe(PlayerController->GetPawn()));
 
-	// The Pawn is the disposable avatar. UnPossess calls Pawn::UnPossessed (old binding cleared) and
-	// Destroy ends its lifetime; the Controller and PlayerState are intentionally left untouched.
-	if (APawn* OldPawn = PlayerController->GetPawn())
+	// The ASC survives even if the pawn disappeared during the death delay.
+	APawn* OldPawn = PlayerController->GetPawn();
+	RelayPlayerState->PrepareForRespawn(IsValid(OldPawn) ? OldPawn : nullptr);
+	if (IsValid(OldPawn) && PlayerController->GetPawn() == OldPawn)
 	{
-		// Respawn cleanup entry: PlayerState and its ASC survive, so this is where temporary combat state
-		// is cleared before the old avatar goes away. D03 applies the reviewed policy: keep long-term
-		// abilities/cooldowns, clear death/downed/control/combo and transient buffs, restore resources.
-		if (AAshenRelayPlayerState* RelayPlayerState = PlayerController->GetPlayerState<AAshenRelayPlayerState>())
-		{
-			RelayPlayerState->PrepareForRespawn(OldPawn);
-		}
-
 		PlayerController->UnPossess();
 		OldPawn->Destroy();
 	}
 
-	// Spawns a new pawn at a PlayerStart and calls Possess on the same controller.
-	RestartPlayer(PlayerController);
+	return TrySpawnReplacement(PlayerController, 3);
+}
 
-	if (AAshenRelayPlayerState* RelayPlayerState = PlayerController->GetPlayerState<AAshenRelayPlayerState>())
+bool AAshenRelayGameMode::TrySpawnReplacement(APlayerController* Player, int32 RetriesLeft)
+{
+	AAshenRelayPlayerState* State = Player->GetPlayerState<AAshenRelayPlayerState>();
+	if (!IsValid(State) || State->IsDead() || Player->GetPawn())
 	{
-		RelayPlayerState->LogAbilitySystemState(TEXT("ServerRespawnEnd"));
+		return false;
 	}
-
-	return PlayerController->GetPawn() != nullptr;
+	RestartPlayer(Player);
+	if (IsValid(Player->GetPawn()))
+	{
+		State->LogAbilitySystemState(TEXT("ServerRespawnEnd"));
+		return true;
+	}
+	UE_LOG(LogAshenRelay, Warning, TEXT("Respawn failed PlayerId=%d RetriesLeft=%d"), State->GetPlayerId(), RetriesLeft);
+	if (RetriesLeft > 0 && !State->IsDead())
+	{
+		// Reuse the logout-cancelled timer slot. Never repeat ASC cleanup on a retry.
+		const TWeakObjectPtr<APlayerController> Key(Player);
+		const TWeakObjectPtr<AAshenRelayPlayerState> Expected(State);
+		FTimerDelegate Retry = FTimerDelegate::CreateWeakLambda(this, [this, Key, Expected, RetriesLeft]()
+		{
+			PendingRespawnTimers.Remove(Key);
+			APlayerController* Current = Key.Get();
+			if (Current && Expected.IsValid() && Current->GetPlayerState<AAshenRelayPlayerState>() == Expected.Get())
+			{
+				TrySpawnReplacement(Current, RetriesLeft - 1);
+			}
+		});
+		FTimerHandle Handle;
+		GetWorldTimerManager().SetTimer(Handle, Retry, 0.5f, false);
+		PendingRespawnTimers.Add(Key, Handle);
+	}
+	return false;
 }
 
 void AAshenRelayGameMode::NotifyPlayerDied(APlayerController* PlayerController)
@@ -338,6 +379,34 @@ void AAshenRelayGameMode::TickD03Probe()
 	}
 	case 2:
 	{
+		// Isolate each blocker before the first paid strike creates a cooldown.
+		for (int32 Index = 0; Index < 2; ++Index)
+		{
+			AAshenRelayPlayerState* Source = States[Index];
+			UAbilitySystemComponent* ASC = Source->GetAbilitySystemComponent();
+			auto CheckBlocker = [&](const FGameplayTag& Tag, const TCHAR* Label)
+			{
+				if (!ASC || Source->GetStrikeCooldownRemaining() > 0.f || Source->GetStaminaValue() < 20.f
+					|| Source->GetTemporaryStateTagCount() || Source->IsDead() || States[1 - Index]->IsDead())
+				{
+					UE_LOG(LogAshenRelay, Error, TEXT("D03Probe invalid baseline for %s"), Label);
+					return;
+				}
+				ASC->AddLooseGameplayTag(Tag);
+				const float Before = Source->GetStaminaValue();
+				const float TargetBefore = States[1 - Index]->GetHealthValue();
+				const bool bActivated = Source->ActivateStrikeForTest(Pawns[1 - Index]);
+				ASC->RemoveLooseGameplayTag(Tag);
+				if (bActivated || Source->GetStaminaValue() != Before || Source->GetStrikeCooldownRemaining() > 0.f
+					|| States[1 - Index]->GetHealthValue() != TargetBefore)
+				{
+					UE_LOG(LogAshenRelay, Error, TEXT("D03Probe unexpected activation or side effect for %s"), Label);
+				}
+				LogD03ProbeAttempt(Label, Source->GetPlayerId(), bActivated, Source->GetStaminaValue());
+			};
+			CheckBlocker(AshenRelayGameplayTags::State_Control_Stunned, TEXT("ControlStrike"));
+			CheckBlocker(AshenRelayGameplayTags::State_Downed, TEXT("DownedStrike"));
+		}
 		const bool bStrike0 = S0->ActivateStrikeForTest(Pawns[1]);
 		LogD03ProbeAttempt(TEXT("Strike"), S0->GetPlayerId(), bStrike0, S0->GetStrikeCooldownRemaining());
 		const bool bStrike1 = S1->ActivateStrikeForTest(Pawns[0]);
@@ -368,11 +437,6 @@ void AAshenRelayGameMode::TickD03Probe()
 		LogD03ProbeAttempt(TEXT("TempState"), S0->GetPlayerId(), bTemp0, S0->GetMaxStaminaValue());
 		const bool bTemp1 = S1->ApplyTemporaryStateForTest();
 		LogD03ProbeAttempt(TEXT("TempState"), S1->GetPlayerId(), bTemp1, S1->GetMaxStaminaValue());
-
-		const bool bControl0 = S0->ActivateStrikeForTest(Pawns[1]);
-		LogD03ProbeAttempt(TEXT("ControlStrike"), S0->GetPlayerId(), bControl0, S0->GetStaminaValue());
-		const bool bControl1 = S1->ActivateStrikeForTest(Pawns[0]);
-		LogD03ProbeAttempt(TEXT("ControlStrike"), S1->GetPlayerId(), bControl1, S1->GetStaminaValue());
 
 		S0->LogAbilitySystemState(TEXT("D03ProbeTempState"));
 		S1->LogAbilitySystemState(TEXT("D03ProbeTempState"));

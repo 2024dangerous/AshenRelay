@@ -12,8 +12,12 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "AshenRelay.h"
+#include "AshenRelayBoss.h"
+#include "AshenRelayEnemy.h"
 #include "AshenRelayGameMode.h"
+#include "AshenRelayHUD.h"
 #include "AshenRelayPlayerState.h"
+#include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
 #include "Widgets/Input/SVirtualJoystick.h"
@@ -39,6 +43,22 @@ void AAshenRelayPlayerController::BeginPlay()
 
 		}
 
+	}
+
+	// D07: replace the engine's default client HUD with the project HUD on local network clients only.
+	// Server worlds keep no HUD; every drawn value on the client comes from replicated state.
+	if (IsLocalPlayerController() && GetNetMode() == NM_Client)
+	{
+		if (MyHUD)
+		{
+			MyHUD->Destroy();
+			MyHUD = nullptr;
+		}
+		FActorSpawnParameters SpawnParams;
+		SpawnParams.Owner = this;
+		SpawnParams.Instigator = GetInstigator();
+		SpawnParams.ObjectFlags |= RF_Transient;
+		MyHUD = GetWorld()->SpawnActor<AAshenRelayHUD>(SpawnParams);
 	}
 
 	const APlayerState* CurrentPlayerState = GetPlayerState<APlayerState>();
@@ -231,6 +251,15 @@ void AAshenRelayPlayerController::SendRespawnRequest()
 
 void AAshenRelayPlayerController::ServerAshenRespawn_Implementation()
 {
+#if !UE_BUILD_SHIPPING
+	// Only a deliberately configured development server may accept the D01 probe.
+	// Never interrupt the death timer, even on a probe server.
+	const auto* State = GetPlayerState<AAshenRelayPlayerState>();
+	if (!HasAuthority() || !FParse::Param(FCommandLine::Get(), TEXT("AshenAllowManualRespawn"))
+		|| !State || State->IsDead() || !IsValid(GetPawn()))
+	{
+		return;
+	}
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][ServerAshenRespawn] World=%s Controller=%s NetMode=%d LocalRole=%s"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), static_cast<int32>(GetNetMode()),
 		*UEnum::GetValueAsString(GetLocalRole()));
@@ -240,6 +269,60 @@ void AAshenRelayPlayerController::ServerAshenRespawn_Implementation()
 	{
 		GameMode->RespawnPlayer(this);
 	}
+#endif
+}
+
+void AAshenRelayPlayerController::AshenBoss()
+{
+#if WITH_EDITOR
+	// Development console helper for manual PIE play. The client only requests a spawn; the server
+	// decides using its own pawn for this controller. Ignored outside editor PIE worlds.
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][AshenBoss] World=%s Controller=%s NetMode=%d LocalRole=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), static_cast<int32>(GetNetMode()),
+		*UEnum::GetValueAsString(GetLocalRole()));
+
+	// Defer one tick like AshenRespawn so the Server RPC also works when invoked under an editor scripting guard.
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &AAshenRelayPlayerController::SendBossRequest));
+	}
+#endif
+}
+
+void AAshenRelayPlayerController::SendBossRequest()
+{
+	ServerAshenBoss();
+}
+
+void AAshenRelayPlayerController::ServerAshenBoss_Implementation()
+{
+#if WITH_EDITOR
+	if (!HasAuthority() || !GetWorld() || GetWorld()->WorldType != EWorldType::PIE)
+	{
+		return;
+	}
+	APawn* SpawnPawn = GetPawn();
+	if (!SpawnPawn)
+	{
+		UE_LOG(LogAshenRelay, Warning, TEXT("[PIE Net][AAshenRelayPlayerController][ServerAshenBoss] Refused: no pawn World=%s Controller=%s"),
+			*GetPathNameSafe(GetWorld()), *GetNameSafe(this));
+		return;
+	}
+	for (TActorIterator<AAshenRelayEnemy> It(GetWorld()); It; ++It)
+	{
+		if (It->GetEnemyHealth() > 0.f)
+		{
+			UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][ServerAshenBoss] Refused: enemy alive Enemy=%s World=%s"),
+				*GetNameSafe(*It), *GetPathNameSafe(GetWorld()));
+			ClientMessage(TEXT("AshenBoss: an enemy is still alive."));
+			return;
+		}
+	}
+	AAshenRelayBoss* Boss = AAshenRelayBoss::SpawnEncounter(SpawnPawn);
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerController][ServerAshenBoss] World=%s Controller=%s Pawn=%s Spawned=%d"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(SpawnPawn), Boss ? 1 : 0);
+	ClientMessage(Boss ? TEXT("AshenBoss: Boss spawned.") : TEXT("AshenBoss: spawn failed."));
+#endif
 }
 
 bool AAshenRelayPlayerController::ShouldUseTouchControls() const

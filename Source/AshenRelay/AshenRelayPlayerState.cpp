@@ -70,6 +70,17 @@ void AAshenRelayPlayerState::BeginPlay()
 	{
 		// On clients this delegate never fires because GameplayEffects only execute on the server.
 		AttributeSet->OnHealthDepleted.AddUObject(this, &AAshenRelayPlayerState::HandleHealthDepleted);
+		// Bind once per persistent ASC. Resolve the current avatar at notification time.
+		AbilitySystemComponent->GetGameplayAttributeValueChangeDelegate(UAshenRelayAttributeSet::GetHealthAttribute())
+			.AddWeakLambda(this, [this](const FOnAttributeChangeData& Change)
+			{
+				if (Change.NewValue <= 0.f || Change.NewValue >= Change.OldValue || bIsDead) return;
+				auto* Avatar = Cast<AAshenRelayCharacter>(AbilitySystemComponent->GetAvatarActor());
+				if (IsValid(Avatar) && Avatar->GetPlayerState() == this)
+				{
+					Avatar->ReactToDamage();
+				}
+			});
 	}
 }
 

@@ -19,7 +19,7 @@ class UAshenRelayCombatStatics : public UBlueprintFunctionLibrary
 	GENERATED_BODY()
 
 public:
-	/** Applies an instant Data.Damage effect to TargetASC. Returns false on non-authority, dead target, invalid amount or missing ASC. */
+	/** True only when the instant Data.Damage effect causes a net Health decrease. */
 	static bool ApplyDamage(UAbilitySystemComponent* SourceASC, UAbilitySystemComponent* TargetASC, float Amount);
 
 	static const UAshenRelayAttributeSet* GetAttributeSet(UAbilitySystemComponent* ASC);

@@ -12,6 +12,7 @@ class USpringArmComponent;
 class UCameraComponent;
 class UInputAction;
 class UAbilitySystemComponent;
+class UAnimSequence;
 struct FInputActionValue;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogTemplateCharacter, Log, All);
@@ -32,6 +33,53 @@ UCLASS()
 class AAshenRelayCharacter : public ACharacter, public IAbilitySystemInterface
 {
 	GENERATED_BODY()
+
+	virtual void Tick(float DeltaSeconds) override;
+	void RequestDodge();
+	void StartDodge(const FVector& Direction);
+	double NextDodgeTime = 0.0;
+
+	void RequestBasicAttack();
+	UFUNCTION(Server, Reliable)
+	void ServerBasicAttack();
+	bool CanPerformGroundAction() const;
+	void UpdateAttackWindow();
+	void BeginSwing(uint8 Step);
+	void CloseAttackWindow();
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastSwing(uint8 Step);
+	void PlayCombatClip(UAnimSequence* Clip, bool bHit);
+	UPROPERTY(EditDefaultsOnly, Category="Combat")
+	TArray<TObjectPtr<UAnimSequence>> AttackClips;
+	UPROPERTY(EditDefaultsOnly, Category="Combat")
+	TObjectPtr<class UAnimSequence> HitClip;
+	TWeakObjectPtr<class UAnimMontage> CombatMontage;
+	bool bPlayingHit = false;
+	uint8 ComboStep = 0;
+	bool bBufferedAttack = false;
+	TWeakObjectPtr<UAbilitySystemComponent> ComboASC;
+
+	// Server-only, per avatar. One damage attempt per ASC per swing.
+	TSet<TWeakObjectPtr<UAbilitySystemComponent>> SwingTargets;
+	uint32 SwingId = 0;
+	double SwingStart = -1.0;
+	double NextAttackTime = 0.0;
+
+	UFUNCTION(Server, Reliable)
+	void ServerDodge(FVector_NetQuantizeNormal Direction);
+
+	UFUNCTION(Client, Reliable)
+	void ClientStartDodge(FVector_NetQuantizeNormal Direction);
+
+	void ToggleLock();
+	void ReleaseCameraLock();
+	bool bCameraLocked = false;
+	bool bSavedUseControlRotation = false;
+	bool bSavedAbsoluteRotation = false;
+	FRotator SavedBoomRotation = FRotator::ZeroRotator;
+	void CycleLock();
+	bool IsLockCandidate(const APawn* Candidate) const;
+	TWeakObjectPtr<APawn> LockTarget;
 
 	/** Camera boom positioning the camera behind the character */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
@@ -63,6 +111,26 @@ public:
 
 	/** Constructor */
 	AAshenRelayCharacter();	
+
+	UFUNCTION(BlueprintCallable, Category="Probe")
+	bool QueuePieAction(FName Action);
+	UFUNCTION(BlueprintPure, Category="Probe")
+	APawn* GetProbeLock() const { return LockTarget.Get(); }
+	void ReactToDamage();
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSwingCount() const { return SwingId; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeComboStep() const { return ComboStep; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeAttackClips() const { return PlayedAttacks; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeHitClips() const { return PlayedHits; }
+
+private:
+	double ProbeMoveUntil = 0.0;
+	int32 PlayedAttacks = 0;
+	int32 PlayedHits = 0;
+public:
 
 	/** IAbilitySystemInterface: forwards to the PlayerState ASC; returns null until the PlayerState is available. */
 	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;

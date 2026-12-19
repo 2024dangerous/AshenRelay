@@ -5,9 +5,12 @@
 #include "AshenRelayPlayerState.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerState.h"
+#include "HAL/PlatformTime.h"
 
 AAshenRelayGameState::AAshenRelayGameState()
 {
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bStartWithTickEnabled = true;
 }
 
 void AAshenRelayGameState::BeginPlay()
@@ -16,6 +19,119 @@ void AAshenRelayGameState::BeginPlay()
 
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameState][BeginPlay] World=%s GameState=%s LocalRole=%s Players=%d"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), PlayerArray.Num());
+}
+
+void AAshenRelayGameState::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+
+	if (FMath::IsFinite(DeltaSeconds) && DeltaSeconds > 0.f)
+	{
+		const float FrameMs = DeltaSeconds * 1000.f;
+		if (FrameMs <= 1000.f)
+		{
+			if (FrameSamples.Num() < FrameWindow)
+			{
+				FrameSamples.Add(FrameMs);
+			}
+			else
+			{
+				FrameSamples[FrameWrite] = FrameMs;
+			}
+			FrameWrite = (FrameWrite + 1) % FrameWindow;
+			++FrameTotalSamples;
+			bStatsCacheValid = false;
+			if (FrameTotalSamples >= FrameNextLogAt)
+			{
+				LogFrameStats(TEXT("Periodic"));
+				FrameNextLogAt += 600;
+			}
+		}
+	}
+}
+
+void AAshenRelayGameState::EnsureFrameStatsCached() const
+{
+	const double Now = FPlatformTime::Seconds();
+	if (bStatsCacheValid && Now - StatsCacheTime < 0.25)
+	{
+		return;
+	}
+
+	CachedAvgMs = 0.f;
+	CachedP95Ms = 0.f;
+	CachedMaxMs = 0.f;
+	CachedOver33 = 0;
+	const int32 Count = FrameSamples.Num();
+	if (Count > 0)
+	{
+		double Sum = 0.0;
+		for (float Value : FrameSamples)
+		{
+			Sum += Value;
+			CachedMaxMs = FMath::Max(CachedMaxMs, Value);
+			if (Value > 33.3333f)
+			{
+				++CachedOver33;
+			}
+		}
+		CachedAvgMs = float(Sum / Count);
+		TArray<float> Sorted = FrameSamples;
+		Sorted.Sort();
+		const int32 Index = FMath::Clamp(FMath::CeilToInt(Sorted.Num() * 0.95f) - 1, 0, Sorted.Num() - 1);
+		CachedP95Ms = Sorted[Index];
+	}
+	bStatsCacheValid = true;
+	StatsCacheTime = Now;
+}
+
+float AAshenRelayGameState::GetFrameAvgMs() const
+{
+	EnsureFrameStatsCached();
+	return CachedAvgMs;
+}
+
+float AAshenRelayGameState::GetFrameP95Ms() const
+{
+	EnsureFrameStatsCached();
+	return CachedP95Ms;
+}
+
+float AAshenRelayGameState::GetFrameMaxMs() const
+{
+	EnsureFrameStatsCached();
+	return CachedMaxMs;
+}
+
+float AAshenRelayGameState::GetFrameFps() const
+{
+	EnsureFrameStatsCached();
+	return CachedAvgMs > 0.f ? 1000.f / CachedAvgMs : 0.f;
+}
+
+int32 AAshenRelayGameState::GetFrameSlowCount() const
+{
+	EnsureFrameStatsCached();
+	return CachedOver33;
+}
+
+void AAshenRelayGameState::ResetFrameStats()
+{
+	FrameSamples.Reset();
+	FrameWrite = 0;
+	FrameTotalSamples = 0;
+	FrameNextLogAt = 600;
+	bStatsCacheValid = false;
+}
+
+void AAshenRelayGameState::LogFrameStats(const TCHAR* Stage) const
+{
+	// Force a fresh computation at the moment the periodic stats are logged.
+	bStatsCacheValid = false;
+	EnsureFrameStatsCached();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameState][FrameStats] Stage=%s World=%s Samples=%d AvgMs=%.2f P95Ms=%.2f MaxMs=%.2f Fps=%.1f Over33=%d"),
+		Stage, *GetPathNameSafe(GetWorld()), FrameSamples.Num(), CachedAvgMs, CachedP95Ms, CachedMaxMs,
+		CachedAvgMs > 0.f ? 1000.f / CachedAvgMs : 0.f, CachedOver33);
 }
 
 void AAshenRelayGameState::AddPlayerState(APlayerState* PlayerState)

@@ -2,6 +2,43 @@
 
 按发布版本倒序记录。功能批次与版本号分别跟踪，见 [ROADMAP.md](ROADMAP.md)。早期条目依据项目会话记录回填，工具数只列有记录的版本。
 
+## 2.0.0-beta.21 · 2026-12-19 · D08 演示采集与作品展示
+
+- initialize / tools/list 实测 231 个工具。新增 `pie_screenshot`（可选 `slot`、`name`）、`pie_record`（`slot`、`name` 必填，可选 `interval` 0.05–5 秒默认 0.15、`frames` 1–600 默认 60）与 `pie_test_demo`（干净试炼场一次脚本化 Boss 战采集截图与帧序列）。`pie_screenshot` 对每个 PIE 客户端世界（或 `slot` 指定本地玩家所在客户端）读取客户端视口渲染目标（含 Canvas HUD，不含编辑器 UI），保存到 `Saved/Screenshots/WindowsEditor/`（按 `<name>_slot<N>.png` 或 `AshenRelay_<index>_slot<N>.png`）；`pie_record` 将固定间隔 PNG 序列保存到 `Saved/Screenshots/Sequence/<name>/<name>_%04d.png`；`pie_test_demo` 输出 `demo_*.png` 截图并录 `battle` 序列（工具会先删该目录下旧 `battle_*.png`），结束停 PIE 并核对地图恢复。需要重建 `AshenMCPBridge` 插件（新增编辑器开发接口 `UAshenBridgeLibrary::CaptureViewport` / `CaptureViewportSequence`，在 `UGameViewportClient::OnViewportRendered` 中按 `FViewport` 读取渲染目标，请求状态以 `TSharedPtr` 持有并在回调后通过 `FTSTicker` 延后一帧移除委托）并重启编辑器（`init_unreal.py` 的 PIE 放行名单已加入三者）。运行自动专项不要加 `-AshenBoss`/`-AshenEncounter`。
+- 实际结果（双客户端单进程 PIE，`L_ProvingGround`）：`pie_test_demo` passed=true、0 issues，6 张截图与 76 帧序列（配置间隔 0.12 s，实测平均间隔约 0.129 s）；`pie_test_battle` 连跑两次 0 issues（avg 16.99/16.96 与 17.06/17.10 ms，P95 19.56/19.31 与 20.97/21.24 ms，慢帧 1/1）；`pie_test_break`、`pie_test_respawn`、`pie_test_pair`、`pie_test_actions`、`pie_test_combo`、`pie_test_enemy`、`pie_test_boss`、`test_dependencies` 7/7、`test_blueprints` 5/5 全部通过。演示截图与 GIF 见 `Docs/Demo/`，运行说明与技术复盘见 `Docs/DEMO.md`。后续同日补充：FFmpeg 9.1 可用后复跑 `pie_test_demo`（0 issues，6 张截图 + 75 帧序列，实测平均间隔约 0.128 s），由序列合成 `Docs/Demo/battle_demo.mp4`（libx264、640×482、60 fps CFR、9.38 s、无音轨）。
+- 未覆盖：真实人工操作录像/音频（MP4 已由采集帧合成，仍为约 8 fps 源帧补帧、无音轨）、丢包、复杂地形、独立 DS 复跑、其他分辨率/DPI 与手感验收；GIF/MP4 中 HUD 帧耗时含采集开销，不作为性能数据。
+
+## 2.0.0-beta.20 · 2026-12-19 · D07 客户端 HUD 与完整战斗性能验收
+
+- initialize / tools/list 实测 228 个工具。新增 `pie_hud`（读取每个 PIE 世界最近的客户端 `AAshenRelayHUD` 快照：双方生命/体力/死亡、Boss 血条/阶段/动作/预警/破防进度与 Broken 倒计时、帧耗时、Ping）、`pie_frame_stats`（读取 `AAshenRelayGameState` 本地滚动窗口帧耗时，可选 `reset`）与 `pie_test_battle`（同一 PIE 局内连续两轮完整 Boss 战斗，校验两客户端 HUD 与三端复制状态、帧耗时、Ping 和位置同步差）。`pie_action` 玩家行增加 `max_hp`、`stamina`、`max_stamina`、`dead`，Boss 行增加 `max_hp`。需要新版项目模块并重启编辑器；运行自动专项时不要加 `-AshenBoss` 或 `-AshenEncounter`。
+- 实测：常规 `pie_test_battle` 两轮均 0 issues（约 45 s），`-PktLag=60` 下通过（Ping 约 148–228 ms，帧耗时 avg 16.7 ms / FPS≈60 / 0 慢帧）。详见 Docs/STATUS.md 与 Saved/AshenMCP/Reports。
+
+## 2.0.0-beta.19 · 2026-12-19 · D06 协同破防验收
+
+- initialize / tools/list 实测 225 个工具。新增 pie_test_break；pie_action 的 Boss 行增加 break_progress、break_count、break_interrupted、broken、broken_seconds。需要新版项目模块并重启编辑器；运行自动专项时不要加 -AshenBoss 或 -AshenEncounter。
+- pie_test_break 分三局在干净试炼场启动双人三端 PIE。成功局：两名不同玩家在 Quake 预警中各命中一次，进度 1→2、技能被打断且无伤害、Broken 3 秒窗口、窗口内普攻 20→30、恢复 Recover；失败局：单人命中后技能自然结算（两名玩家 84/84）且进度清零；中断局：贡献者阵亡后进度清零、中断计数 +1，技能在存活玩家身上正常结算（landed=1、存活玩家 84）。三局三端 0 issues。另以 -PktLag=60（客户端 ping 约 175–316 ms）复测三局通过。
+- 未覆盖渲染画面/动作与命中帧对齐、复杂地形、丢包与独立 DS。
+
+## 2.0.0-beta.18 · 2026-12-19 · Boss 三端验收
+
+- initialize / tools/list 实测 224 个工具。新增 pie_test_boss，pie_action 增加 boss、boss_cover 和 retreat，快照记录范围、预警实例数与服务器校时后的剩余秒数。需要新版项目模块，运行自动专项时不要加 -AshenBoss 或 -AshenEncounter。
+- 在干净试炼场先后开启两轮双人 PIE。第一轮把两玩家放在 Boss 两侧，检查多人震地、伤害转火、扇形方向、半血、第二阶段两招及死亡清场。第二轮生成临时 Visibility 遮挡并触发反向闪避，检查圈内遮挡者和圈外玩家均不扣血。两轮已通过。实例数不验证画面颜色和地形贴合，测试墙只用于服务器判定。
+
+## 2.0.0-beta.17 · 2026-12-19 · 首个近战敌人
+
+- initialize 与 tools/list 确认 223 个工具。pie_action 增加 enemy、defeat_player，后者只在 PIE 服务端对指定玩家调用已有伤害探针。快照增加敌方 ASC 归属、目标槽位、阶段、动作、命中数、动画启动计数及死亡标签。
+- pie_test_enemy 在干净试炼场启动双客户端 PIE，自行生成敌人，使用玩家连段触发半血和死亡，验证自动解锁及尸体消失，再生成敌人并击倒原目标核对转火。三端通过。运行它时不要加 -AshenEncounter。动画启动计数无法验证最终混合效果。
+
+## 2.0.0-beta.16 · 2026-12-19 · 连段与受击
+
+- initialize / tools/list 确认 222 个工具。新增 pie_test_combo，扩展 pie_action 的 combo 和 cancel 操作。需要重编项目并重启编辑器。沿用三端 PIE，使用试炼场临时靶子，结束后恢复原地图。
+- 实测三段后靶子 30 HP，下一次攻击缓存后闪避只出第一段，靶子剩 10 HP。受击阶段用 pie_asc_damage 验证两玩家均剩 95 HP，检查临时标签和客户端动态蒙太奇启动计数。计数不代表最终画面或手感。
+
+## 2.0.0-beta.15 · 2026-12-19 · D02 和 D04 动作验收
+
+- initialize 和 tools/list 实测 221 个工具。新增 pie_action（按 slot 调用 PIE 动作或读取镜头和靶子）与 pie_test_actions（干净试炼场启动双人 PIE，检查两人移动、闪避、镜头隔离和两次普攻，退出后核对地图）。需要新版项目模块并重启编辑器。PIE 中 status 返回 map=null，避免访问受限编辑器世界。
+- 实测双客户端与服务器位移一致，切换锁定仅改变拥有者镜头，临时靶子生命三端 100→80→60。探针调用输入处理函数，不验证物理按键、动画或独立进程弱网。pie_test_respawn 的手动阶段需在隔离开发服务端启用 -AshenAllowManualRespawn。
+
 ## 2.0.0-beta.14 · 2026-12-18 · D03 GAS 战斗与重生验收扩展
 
 新增 3 个工具，共 219 个，原生接口数不变。不需要重新构建 AshenMCPBridge，但需重新加载编辑器/MCP 客户端工具列表并重启编辑器（`init_unreal.py` 的 PIE 放行名单有更新）。

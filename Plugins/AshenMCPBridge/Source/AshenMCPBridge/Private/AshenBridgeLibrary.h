@@ -13,6 +13,14 @@ class UAshenBridgeLibrary : public UBlueprintFunctionLibrary
     GENERATED_BODY()
 
 public:
+    /** D08 dev-only capture: request one PNG of the target PIE world's game viewport render target (Canvas HUD included). */
+    UFUNCTION(BlueprintCallable, Category = "AshenMCP|Editor")
+    static FString CaptureViewport(UObject* WorldContext, const FString& Filename);
+
+    /** D08 dev-only capture: save up to MaxFrames PNGs (Prefix_0000.png...) from the target PIE world's viewport at IntervalSeconds. */
+    UFUNCTION(BlueprintCallable, Category = "AshenMCP|Editor")
+    static int32 CaptureViewportSequence(UObject* WorldContext, const FString& Directory, const FString& Prefix, float IntervalSeconds, int32 MaxFrames);
+
     UFUNCTION(BlueprintCallable, Category = "AshenMCP|Editor")
     static FString ManageTags(FString TagName, bool RegisterTag);
 

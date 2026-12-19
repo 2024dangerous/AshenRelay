@@ -51,11 +51,12 @@ public:
 	/** Server-only: called when a player's Health reaches zero; starts the delayed respawn timer. */
 	void NotifyPlayerDied(APlayerController* PlayerController);
 
-	/** Delay between death and automatic respawn. The dev AshenRespawn command still respawns immediately. */
+	/** Delay between death and automatic respawn. Manual probes cannot shorten this delay. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "AshenRelay|Flow")
 	float RespawnDelay = 3.f;
 
 protected:
+	bool bEncounterStarted = false;
 	virtual void BeginPlay() override;
 
 	/** Lowest non-negative slot not used by another player in this match. */
@@ -66,6 +67,8 @@ protected:
 
 	/** Timer callback: respawns only if the controller still exists and its PlayerState is still dead. */
 	void HandleScheduledRespawn(TWeakObjectPtr<APlayerController> WeakController);
+
+	bool TrySpawnReplacement(APlayerController* Player, int32 RetriesLeft);
 
 	/** One pending respawn timer per controller; keyed weakly so a disconnected client never blocks shutdown. */
 	TMap<TWeakObjectPtr<APlayerController>, FTimerHandle> PendingRespawnTimers;
