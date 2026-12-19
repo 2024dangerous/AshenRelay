@@ -15,7 +15,10 @@ from ashen_reload import ModuleSet
 modules = ModuleSet(lambda message: print("[AshenMCP] " + message, file=sys.stderr, flush=True))
 QUEUE = ROOT / "Saved" / "AshenMCP" / "v1_1"
 TOOLS = {
-    "pie_test_demo": "D08: capture clean client viewport screenshots (baseline, Boss warning, co-op break, phase 2, victory) and a PNG frame sequence during one scripted two-client Boss fight, then stop and verify restoration.",
+    "pie_test_demo": "D08: validate the clean environment first, then capture client viewport screenshots (baseline, Boss warning, co-op break, phase 2, victory) and a PNG frame sequence into new per-run directories during one scripted two-client Boss fight; never clears old captures; stops and verifies restoration.",
+    "pie_test_round_edges": "Isolated two-client PIE. Simulate seat changes, a death during reconnect, same-frame Last Ember and grace timeout via server fixtures. No socket disconnect.",
+    "pie_test_rounds": "Run three consecutive official rounds with two PIE clients via ready, cancel, rematch, normal movement and attacks. No debug spawn, teleport, damage or healing.",
+    "pie_test_lock": "D02-01: run one clean two-client PIE round verifying lock-on priority: with no Lockable target the living teammate is the fallback; with two Lockable targets (a second farther than the teammate) lock and cycle stay on targets and skip the teammate, turn the local camera, and keep control rotation and the other client unchanged; stops and verifies restoration.",
     "pie_test_battle": "D07: run two consecutive complete Boss battles in one clean two-client PIE session, verifying client HUD snapshots, game frame timing, ping and cross-world position deltas, then stop and verify restoration.",
     "pie_test_break": "Run three clean three-world PIE rounds for D06 co-op break: interrupt a Boss warning with both players, one-player failure, downed-contributor interruption, damage window and recovery.",
     "pie_test_boss": "Run two clean three-world PIE rounds for Boss threat, attacks, warnings, phase shift, death, retreat and cover.",
@@ -24,7 +27,7 @@ TOOLS = {
     "pie_test_combo": "Check D04 buffered attacks, finisher, dodge interruption and client reactions in clean two-client PIE.",
     "pie_check": "Check an active in-process pair against server player IDs, roles and position deltas.",
     "pie_test_pair": "Start PIE with current settings on a clean map, require two matching snapshots of two clients and one server, then stop and verify restoration.",
-    "pie_test_respawn": "Start a clean pair PIE, verify ASC identity/avatar/interface/grant/delegate, D03 strike cost/cooldown/damage, death replication and auto respawn, temporary-state cleanup and cooldown retention across auto/client/server respawns, then stop and verify restoration. Covers D01-01, D01-02 and D03 acceptance.",
+    "pie_test_respawn": "Start a clean pair PIE, verify ASC identity/avatar/interface/grant/delegate, D03 strike cost/cooldown/damage, death replication and auto respawn, temporary-state cleanup and cooldown ticking during death, expiry by the 5s automatic respawn and retention across client/server manual respawns, then stop and verify restoration. Covers D01-01, D01-02 and D03 acceptance.",
     "asset_sizes": "Rank saved Content .uasset/.umap sizes, excluding external packages. Optional relative filename filter.",
     "log_summary": "Count severity lines in the last 2 MB of editor log with optional substring filter.",
     "assets": "Search up to 100 project asset/map paths by substring, even offline.",
@@ -134,6 +137,12 @@ def call(name, args):
         return diagnostics.test_battle(editor_call)
     if name == "pie_test_demo":
         return diagnostics.test_demo(editor_call)
+    if name == "pie_test_round_edges":
+        return diagnostics.test_round_edges(editor_call)
+    if name == "pie_test_rounds":
+        return diagnostics.test_rounds(editor_call)
+    if name == "pie_test_lock":
+        return diagnostics.test_lock(editor_call)
     if name == "pie_test_respawn":
         return diagnostics.test_respawn(editor_call)
     if name == "asset_sizes":
@@ -180,7 +189,7 @@ def handle(message):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in versions else versions[-1],
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.21"}}
+                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.26"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

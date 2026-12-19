@@ -8,6 +8,7 @@
 #include "AshenRelayGameMode.generated.h"
 
 class AAshenRelayPlayerState;
+class AAshenRelayBoss;
 
 /**
  *  Server-authoritative rules and player lifecycle for AshenRelay.
@@ -53,9 +54,49 @@ public:
 
 	/** Delay between death and automatic respawn. Manual probes cannot shorten this delay. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "AshenRelay|Flow")
-	float RespawnDelay = 3.f;
+	float RespawnDelay = 5.f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="AshenRelay|Flow", meta=(ClampMin="1"))
+	int32 MaxCombatants = 2;
+
+	UPROPERTY(EditDefaultsOnly, Category="AshenRelay|Flow", meta=(ClampMin="1"))
+	float CountdownSeconds = 3.f;
+
+	UPROPERTY(EditDefaultsOnly, Category="AshenRelay|Flow", meta=(ClampMin="1"))
+	float ReconnectGraceSeconds = 10.f;
+
+	bool AllowsDebugEncounter() const;
+
+	UFUNCTION(BlueprintCallable, Category="AshenRelay|Probe")
+	bool ProbeRound(FName Scenario, int32 Slot);
+	void RequestRound(APlayerController* Sender, int32 MatchId, uint8 Action);
+	void CreditHit(AAshenRelayBoss* Boss, AAshenRelayPlayerState* Player, float Damage, bool Contribution, bool Trigger);
+
+private:
+	struct FReservation
+	{
+		TWeakObjectPtr<AAshenRelayPlayerState> State;
+		double Expiry = 0;
+		double RespawnAt = 0;
+	};
+	TMap<int32, FReservation> Reservations;
+	TWeakObjectPtr<AAshenRelayBoss> RoundBoss;
+	bool bDisconnectLoss = false;
+	void EvaluateRound(UWorld* World, ELevelTick TickType, float DeltaSeconds);
+	void CancelCountdown();
+	void ResetRound();
+	void ReleaseReservation(int32 Slot);
+	void Admit(APlayerController* NewPlayer);
+	void Reserve(APlayerController* ExitingPC);
+#if WITH_EDITOR
+	TMap<int32, TWeakObjectPtr<APlayerController>> SimulatedDepartures;
+#endif
+	void ScheduleRespawn(APlayerController* Player, float Delay);
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
+
 
 protected:
+	void RefreshLobby(const APlayerState* Leaving = nullptr);
 	bool bEncounterStarted = false;
 	virtual void BeginPlay() override;
 

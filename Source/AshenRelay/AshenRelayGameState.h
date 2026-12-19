@@ -6,6 +6,67 @@
 #include "GameFramework/GameStateBase.h"
 #include "AshenRelayGameState.generated.h"
 
+UENUM(BlueprintType)
+enum class ERelayMatchPhase : uint8
+{
+	WaitingForPlayers,
+	Preparing,
+	Countdown,
+	InCombat,
+	Victory,
+	Defeat
+};
+
+UENUM(BlueprintType)
+enum class ERelayResult : uint8 { None, Victory, Defeat };
+
+USTRUCT(BlueprintType)
+struct FRelaySeat
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	bool bReady = false;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	bool bRematch = false;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	double AwayUntil = 0;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	float DamageDealt = 0;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	int32 BreakContributions = 0;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	int32 BreakTriggers = 0;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	int32 Deaths = 0;
+};
+
+USTRUCT(BlueprintType)
+struct FRelayLobbyState
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	ERelayMatchPhase Phase = ERelayMatchPhase::WaitingForPlayers;
+
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	int32 Combatants = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	int32 Capacity = 2;
+
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	int32 MatchId = 1;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	double PhaseEndTime = 0;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	ERelayResult Result = ERelayResult::None;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	bool bSpecialVictory = false;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	TArray<FRelaySeat> Seats;
+};
+
 /**
  *  Match state shared by the server and all clients.
  *
@@ -20,6 +81,20 @@ class AAshenRelayGameState : public AGameStateBase
 
 public:
 	AAshenRelayGameState();
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	UFUNCTION(BlueprintPure, Category="AshenRelay|Flow")
+	FRelayLobbyState GetLobbyState() const { return Lobby; }
+
+	const FRelayLobbyState& ReadLobby() const { return Lobby; }
+
+private:
+	friend class AAshenRelayGameMode;
+
+	UPROPERTY(Replicated)
+	FRelayLobbyState Lobby;
+
+public:
 
 	/** Called on server and clients when a PlayerState registers with this GameState. */
 	virtual void AddPlayerState(APlayerState* PlayerState) override;

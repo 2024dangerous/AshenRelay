@@ -3,6 +3,7 @@
 #include "AshenRelayGameMode.h"
 #include "AshenRelay.h"
 #include "AshenRelayCharacter.h"
+#include "AshenRelayCombatStatics.h"
 #include "AshenRelayEnemy.h"
 #include "AshenRelayBoss.h"
 #include "AshenRelayGameState.h"
@@ -11,6 +12,7 @@
 #include "AbilitySystemComponent.h"
 #include "AshenRelayGameplayTags.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/GameStateBase.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -30,7 +32,7 @@ AAshenRelayGameMode::AAshenRelayGameMode()
 	GameStateClass = AAshenRelayGameState::StaticClass();
 }
 
-void AAshenRelayGameMode::PostLogin(APlayerController* NewPlayer)
+void AAshenRelayGameMode::Admit(APlayerController* NewPlayer)
 {
 	// AController::InitPlayerState created the server PlayerState while the PlayerController was spawned,
 	// so it already exists here, before Super::PostLogin calls HandleStartingNewPlayer -> RestartPlayer.
@@ -38,8 +40,59 @@ void AAshenRelayGameMode::PostLogin(APlayerController* NewPlayer)
 	AAshenRelayPlayerState* RelayPlayerState = NewPlayer ? NewPlayer->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
 	if (RelayPlayerState)
 	{
-		RelayPlayerState->SetPlayerSlot(FindFreePlayerSlot(RelayPlayerState));
+		const auto* GS = GetGameState<AAshenRelayGameState>();
+		const bool Locked = GS && (GS->Lobby.Phase == ERelayMatchPhase::InCombat || GS->Lobby.Phase == ERelayMatchPhase::Countdown);
+		int32 Slot = INDEX_NONE;
+		if (!MustSpectate(NewPlayer) && RelayPlayerState->GetUniqueId().IsValid())
+		{
+			for (const auto& Item : Reservations)
+			{
+				auto* Old = Item.Value.State.Get();
+				if (Old && Item.Value.Expiry > GetWorld()->GetTimeSeconds() && Old->GetUniqueId() == RelayPlayerState->GetUniqueId())
+				{
+					Slot = Item.Key;
+					break;
+				}
+			}
+		}
+		if (Slot != INDEX_NONE)
+		{
+			const FReservation Saved = Reservations.FindAndRemoveChecked(Slot);
+			auto* Old = Saved.State.Get();
+			// Keep the original ASC, attributes, identity and cooldowns; only the avatar is rebuilt.
+			Old->SetOwner(NewPlayer);
+			NewPlayer->SetPlayerState(Old);
+			RelayPlayerState->Destroy();
+			RelayPlayerState = Old;
+			GetGameState<AAshenRelayGameState>()->Lobby.Seats[Slot].AwayUntil = 0;
+			if (Old->IsDead() && GS->Lobby.Result == ERelayResult::None)
+			{
+				ScheduleRespawn(NewPlayer, FMath::Max(0.1, Saved.RespawnAt - GetWorld()->GetTimeSeconds()));
+			}
+			Old->ForceNetUpdate();
+		}
+		else if (!Locked && !MustSpectate(NewPlayer))
+		{
+			Slot = FindFreePlayerSlot(RelayPlayerState);
+			if (Slot != INDEX_NONE && Reservations.Contains(Slot)) ReleaseReservation(Slot);
+		}
+		if (Slot == INDEX_NONE)
+		{
+			// MustSpectate reads IsOnlyASpectator during Super::PostLogin.
+			NewPlayer->StartSpectatingOnly();
+		}
+		else
+		{
+			RelayPlayerState->SetPlayerSlot(Slot);
+		}
+		RefreshLobby();
 	}
+}
+
+void AAshenRelayGameMode::PostLogin(APlayerController* NewPlayer)
+{
+	Admit(NewPlayer);
+	const auto* RelayPlayerState = NewPlayer ? NewPlayer->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
 
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][PostLogin][Begin] World=%s Controller=%s PlayerId=%d PlayerSlot=%d ExistingPawn=%s"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(NewPlayer),
@@ -66,17 +119,43 @@ void AAshenRelayGameMode::PostLogin(APlayerController* NewPlayer)
 	}
 }
 
+void AAshenRelayGameMode::Reserve(APlayerController* ExitingPC)
+{
+	auto* RelayPlayerState = ExitingPC->GetPlayerState<AAshenRelayPlayerState>();
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	const int32 Slot = RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE;
+	if (GS && GS->Lobby.Seats.IsValidIndex(Slot) && !GetWorld()->bIsTearingDown)
+	{
+		if (GS->Lobby.Phase == ERelayMatchPhase::Countdown || GS->Lobby.Phase == ERelayMatchPhase::Preparing) CancelCountdown();
+		FRelaySeat& Seat = GS->Lobby.Seats[Slot];
+		Seat.bReady = Seat.bRematch = false;
+		const double Now = GetWorld()->GetTimeSeconds();
+		Seat.AwayUntil = Now + FMath::Max(1.f, ReconnectGraceSeconds);
+		auto& Saved = Reservations.FindOrAdd(Slot);
+		Saved.State = ExitingPC->GetPlayerState<AAshenRelayPlayerState>();
+		Saved.Expiry = Seat.AwayUntil;
+		if (const auto* Handle = PendingRespawnTimers.Find(ExitingPC))
+			Saved.RespawnAt = Now + GetWorldTimerManager().GetTimerRemaining(*Handle);
+	}
+	ClearPendingRespawn(ExitingPC);
+}
+
 void AAshenRelayGameMode::Logout(AController* Exiting)
 {
 	const APlayerState* PlayerState = Exiting ? Exiting->GetPlayerState<APlayerState>() : nullptr;
 	const AAshenRelayPlayerState* RelayPlayerState = Exiting ? Exiting->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
 
-	if (APlayerController* ExitingPC = Cast<APlayerController>(Exiting))
-	{
-		ClearPendingRespawn(ExitingPC);
-	}
+	if (APlayerController* ExitingPC = Cast<APlayerController>(Exiting)) Reserve(ExitingPC);
 
+	// The departing PlayerState can still be in PlayerArray during Logout.
+	RefreshLobby(PlayerState);
 	Super::Logout(Exiting);
+	if (RelayPlayerState && Reservations.Contains(RelayPlayerState->GetPlayerSlot()))
+	{
+		// CleanupPlayerState normally destroys the ASC immediately after Logout.
+		Exiting->SetPlayerState(nullptr);
+		Reservations[RelayPlayerState->GetPlayerSlot()].State->SetOwner(nullptr);
+	}
 
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameMode][Logout] World=%s Controller=%s PlayerId=%d PlayerSlot=%d Pawn=%s"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(Exiting),
@@ -96,9 +175,13 @@ void AAshenRelayGameMode::RestartPlayer(AController* NewPlayer)
 		RelayPlayerState ? RelayPlayerState->GetPlayerSlot() : INDEX_NONE,
 		*GetNameSafe(NewPlayer ? NewPlayer->GetPawn() : nullptr));
 
+	if (!RelayPlayerState || RelayPlayerState->GetPlayerSlot() == INDEX_NONE || RelayPlayerState->IsOnlyASpectator())
+	{
+		return;
+	}
 	Super::RestartPlayer(NewPlayer);
 
-	if (!bEncounterStarted && NewPlayer && NewPlayer->IsPlayerController() && NewPlayer->GetPawn())
+	if (AllowsDebugEncounter() && !bEncounterStarted && NewPlayer && NewPlayer->IsPlayerController() && NewPlayer->GetPawn())
 	{
 		if (FParse::Param(FCommandLine::Get(), TEXT("AshenBoss")))
 		{
@@ -121,13 +204,14 @@ void AAshenRelayGameMode::RestartPlayer(AController* NewPlayer)
 
 bool AAshenRelayGameMode::RespawnPlayer(APlayerController* PlayerController)
 {
-	if (!HasAuthority() || !IsValid(PlayerController))
+	const auto* GS = GetGameState<AAshenRelayGameState>();
+	if (!HasAuthority() || !IsValid(PlayerController) || (GS && GS->Lobby.Result != ERelayResult::None))
 	{
 		return false;
 	}
 
 	AAshenRelayPlayerState* RelayPlayerState = PlayerController->GetPlayerState<AAshenRelayPlayerState>();
-	if (!IsValid(RelayPlayerState))
+	if (!IsValid(RelayPlayerState) || RelayPlayerState->GetPlayerSlot() == INDEX_NONE || RelayPlayerState->IsOnlyASpectator())
 	{
 		return false;
 	}
@@ -192,6 +276,22 @@ void AAshenRelayGameMode::NotifyPlayerDied(APlayerController* PlayerController)
 		return;
 	}
 
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	if (GS && GS->Lobby.Result != ERelayResult::None) return;
+	if (GS && GS->Lobby.Phase == ERelayMatchPhase::InCombat)
+	{
+		auto* PS = PlayerController->GetPlayerState<AAshenRelayPlayerState>();
+		if (PS && GS->Lobby.Seats.IsValidIndex(PS->GetPlayerSlot()))
+		{
+			++GS->Lobby.Seats[PS->GetPlayerSlot()].Deaths;
+			GS->ForceNetUpdate();
+		}
+	}
+	ScheduleRespawn(PlayerController, RespawnDelay);
+}
+
+void AAshenRelayGameMode::ScheduleRespawn(APlayerController* PlayerController, float Seconds)
+{
 	ClearPendingRespawn(PlayerController);
 
 	UWorld* World = GetWorld();
@@ -200,7 +300,7 @@ void AAshenRelayGameMode::NotifyPlayerDied(APlayerController* PlayerController)
 		return;
 	}
 
-	const float Delay = FMath::Max(0.1f, RespawnDelay);
+	const float Delay = FMath::Max(0.1f, Seconds);
 	FTimerHandle TimerHandle;
 	const TWeakObjectPtr<APlayerController> WeakController(PlayerController);
 	FTimerDelegate RespawnDelegate = FTimerDelegate::CreateWeakLambda(this, [this, WeakController]()
@@ -258,6 +358,8 @@ void AAshenRelayGameMode::HandleScheduledRespawn(TWeakObjectPtr<APlayerControlle
 void AAshenRelayGameMode::BeginPlay()
 {
 	Super::BeginPlay();
+	FWorldDelegates::OnWorldPostActorTick.AddUObject(this, &AAshenRelayGameMode::EvaluateRound);
+	RefreshLobby();
 
 #if !UE_BUILD_SHIPPING
 	// External dedicated-server acceptance automation: only armed by the explicit -AshenD03Probe switch.
@@ -281,7 +383,7 @@ int32 AAshenRelayGameMode::FindFreePlayerSlot(const AAshenRelayPlayerState* Igno
 		for (const APlayerState* PlayerState : CurrentGameState->PlayerArray)
 		{
 			const AAshenRelayPlayerState* RelayPlayerState = Cast<AAshenRelayPlayerState>(PlayerState);
-			if (RelayPlayerState && RelayPlayerState != IgnoredPlayerState && RelayPlayerState->GetPlayerSlot() >= 0)
+			if (RelayPlayerState && RelayPlayerState != IgnoredPlayerState && !Reservations.Contains(RelayPlayerState->GetPlayerSlot()) && RelayPlayerState->GetPlayerSlot() >= 0)
 			{
 				UsedSlots.Add(RelayPlayerState->GetPlayerSlot());
 			}
@@ -294,7 +396,238 @@ int32 AAshenRelayGameMode::FindFreePlayerSlot(const AAshenRelayPlayerState* Igno
 	{
 		++Slot;
 	}
-	return Slot;
+	return Slot < FMath::Max(1, MaxCombatants) ? Slot : INDEX_NONE;
+}
+
+void AAshenRelayGameMode::RefreshLobby(const APlayerState* Leaving)
+{
+	AAshenRelayGameState* State = GetGameState<AAshenRelayGameState>();
+	if (!State) return;
+
+	FRelayLobbyState& Lobby = State->Lobby;
+	Lobby.Capacity = FMath::Max(1, MaxCombatants);
+	Lobby.Seats.SetNum(Lobby.Capacity);
+	Lobby.Combatants = 0;
+	for (const APlayerState* Entry : State->PlayerArray)
+	{
+		const auto* Player = Cast<AAshenRelayPlayerState>(Entry);
+		if (IsValid(Player) && Player != Leaving && !Reservations.Contains(Player->GetPlayerSlot()) && Player->GetPlayerSlot() >= 0 && !Player->IsOnlyASpectator())
+		{
+			++Lobby.Combatants;
+		}
+	}
+	if (Lobby.Phase == ERelayMatchPhase::WaitingForPlayers || Lobby.Phase == ERelayMatchPhase::Preparing)
+	{
+		Lobby.Phase = Lobby.Combatants >= Lobby.Capacity ? ERelayMatchPhase::Preparing : ERelayMatchPhase::WaitingForPlayers;
+	}
+	State->ForceNetUpdate();
+}
+
+void AAshenRelayGameMode::EndPlay(const EEndPlayReason::Type Reason)
+{
+	FWorldDelegates::OnWorldPostActorTick.RemoveAll(this);
+	Super::EndPlay(Reason);
+}
+
+bool AAshenRelayGameMode::AllowsDebugEncounter() const
+{
+	const auto* GS = GetGameState<AAshenRelayGameState>();
+	return GS && (GS->Lobby.Phase == ERelayMatchPhase::WaitingForPlayers || GS->Lobby.Phase == ERelayMatchPhase::Preparing);
+}
+
+void AAshenRelayGameMode::ReleaseReservation(int32 Slot)
+{
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	auto Saved = Reservations.FindAndRemoveChecked(Slot);
+	if (auto* Old = Saved.State.Get()) Old->Destroy();
+	auto& Seat = GS->Lobby.Seats[Slot];
+	Seat.AwayUntil = 0;
+	if (GS->Lobby.Phase == ERelayMatchPhase::InCombat) bDisconnectLoss = true;
+	else if (GS->Lobby.Result == ERelayResult::None) Seat = FRelaySeat();
+	GS->ForceNetUpdate();
+}
+
+void AAshenRelayGameMode::CancelCountdown()
+{
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	for (auto& Seat : GS->Lobby.Seats) Seat.bReady = false;
+	GS->Lobby.PhaseEndTime = 0;
+	GS->Lobby.Phase = ERelayMatchPhase::Preparing;
+	RefreshLobby();
+}
+
+void AAshenRelayGameMode::RequestRound(APlayerController* Sender, int32 MatchId, uint8 Action)
+{
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	auto* PS = Sender ? Sender->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+	if (!GS || !PS || PS->GetOwner() != Sender || PS->IsOnlyASpectator()) return;
+	auto& L = GS->Lobby;
+	const int32 Slot = PS->GetPlayerSlot();
+	if (MatchId != L.MatchId || !L.Seats.IsValidIndex(Slot) || Reservations.Contains(Slot)) return;
+	auto& Seat = L.Seats[Slot];
+	if (Action == 2 && L.Result != ERelayResult::None && !Seat.bRematch)
+	{
+		Seat.bRematch = true;
+		GS->ForceNetUpdate();
+		if (L.Combatants == L.Capacity && !L.Seats.ContainsByPredicate([](const auto& S){ return !S.bRematch; }))
+			ResetRound();
+		return;
+	}
+	if (Action == 0 && Seat.bReady && (L.Phase == ERelayMatchPhase::Countdown || AllowsDebugEncounter()))
+	{
+		if (L.Phase == ERelayMatchPhase::Countdown) CancelCountdown();
+		else Seat.bReady = false;
+		GS->ForceNetUpdate();
+		return;
+	}
+	if (Action != 1 || L.Phase != ERelayMatchPhase::Preparing || Seat.bReady || PS->IsDead() || !Sender->GetPawn()) return;
+	for (TActorIterator<AAshenRelayEnemy> It(GetWorld()); It; ++It)
+		if (It->GetEnemyHealth() > 0) return;
+	Seat.bReady = true;
+	if (L.Combatants == L.Capacity && !L.Seats.ContainsByPredicate([](const auto& S){ return !S.bReady; }))
+	{
+		L.Phase = ERelayMatchPhase::Countdown;
+		L.PhaseEndTime = GetWorld()->GetTimeSeconds() + FMath::Max(1.f, CountdownSeconds);
+	}
+	GS->ForceNetUpdate();
+}
+
+void AAshenRelayGameMode::CreditHit(AAshenRelayBoss* Boss, AAshenRelayPlayerState* Player, float Damage, bool Contribution, bool Trigger)
+{
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	if (!GS || GS->Lobby.Phase != ERelayMatchPhase::InCombat || RoundBoss.Get() != Boss || !Player) return;
+	const int32 Slot = Player->GetPlayerSlot();
+	if (!GS->Lobby.Seats.IsValidIndex(Slot) || Reservations.Contains(Slot)) return;
+	auto& Seat = GS->Lobby.Seats[Slot];
+	Seat.DamageDealt += Damage;
+	if (Contribution) ++Seat.BreakContributions;
+	if (Trigger) ++Seat.BreakTriggers;
+	GS->ForceNetUpdate();
+}
+
+void AAshenRelayGameMode::ResetRound()
+{
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	auto& L = GS->Lobby;
+	for (TActorIterator<AAshenRelayEnemy> It(GetWorld()); It; ++It) It->Destroy();
+	RoundBoss.Reset();
+	bDisconnectLoss = false;
+	++L.MatchId;
+	L.Result = ERelayResult::None;
+	L.bSpecialVictory = false;
+	L.Phase = ERelayMatchPhase::WaitingForPlayers;
+	L.PhaseEndTime = 0;
+	for (auto& Seat : L.Seats) Seat = FRelaySeat();
+	for (auto It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+	{
+		auto* PC = It->Get();
+		if (PC && PC->PlayerState && !PC->PlayerState->IsOnlyASpectator()) RespawnPlayer(PC);
+	}
+	RefreshLobby();
+}
+
+bool AAshenRelayGameMode::ProbeRound(FName Scenario, int32 Slot)
+{
+#if WITH_EDITOR
+	// Local editor only. Never expose damage or identity selection through an RPC.
+	if (GetWorld()->WorldType != EWorldType::PIE || !HasAuthority()) return false;
+	if (Scenario == TEXT("return") || Scenario == TEXT("replace"))
+	{
+		auto* Record = Reservations.Find(Slot);
+		auto* PC = SimulatedDepartures.FindRef(Slot).Get();
+		if (!PC || PC->PlayerState || !Record || !Record->State.IsValid()) return false;
+		auto* Fresh = GetWorld()->SpawnActor<AAshenRelayPlayerState>(PlayerStateClass);
+		if (!Fresh) return false;
+		Fresh->SetOwner(PC);
+		if (Scenario == TEXT("return")) Fresh->SetUniqueId(Record->State->GetUniqueId());
+		else Fresh->SetPlayerId(Record->State->GetPlayerId() + 10000);
+		PC->SetPlayerState(Fresh);
+		Admit(PC);
+		RestartPlayer(PC);
+		SimulatedDepartures.Remove(Slot);
+		return PC->GetPawn() != nullptr || (PC->PlayerState && PC->PlayerState->IsOnlyASpectator());
+	}
+	for (auto It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+	{
+		auto* PC = It->Get();
+		auto* PS = PC ? PC->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+		if (!PS || PS->GetPlayerSlot() != Slot || Slot < 0) continue;
+		if (Scenario == TEXT("leave"))
+		{
+			SimulatedDepartures.Add(Slot, PC);
+			if (APawn* Pawn = PC->GetPawn()) { PC->UnPossess(); Pawn->Destroy(); }
+			Reserve(PC);
+			PC->SetPlayerState(nullptr);
+			PS->SetOwner(nullptr);
+			RefreshLobby();
+			return true;
+		}
+		if (Scenario == TEXT("tie") && RoundBoss.IsValid())
+		{
+			if (!UAshenRelayCombatStatics::ApplyDamage(PS->GetAbilitySystemComponent(), RoundBoss->GetAbilitySystemComponent(), 10000.f)) return false;
+			for (APlayerState* Entry : GameState->PlayerArray)
+			{
+				auto* Player = Cast<AAshenRelayPlayerState>(Entry);
+				if (Player && Player->GetPlayerSlot() >= 0) Player->ApplyDamageToSelfForTest(10000.f);
+			}
+			return true;
+		}
+	}
+#endif
+	return false;
+}
+
+void AAshenRelayGameMode::EvaluateRound(UWorld* World, ELevelTick TickType, float DeltaSeconds)
+{
+	if (World != GetWorld() || World->bIsTearingDown || TickType == LEVELTICK_PauseTick) return;
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	if (!GS) return;
+	auto& L = GS->Lobby;
+	const double Now = World->GetTimeSeconds();
+	TArray<int32> Expired;
+	for (const auto& Entry : Reservations)
+		if (Now >= Entry.Value.Expiry) Expired.Add(Entry.Key);
+	for (int32 Slot : Expired) ReleaseReservation(Slot);
+
+	if (L.Phase == ERelayMatchPhase::Countdown && Now >= L.PhaseEndTime)
+	{
+		APawn* Anchor = nullptr;
+		int32 Alive = 0;
+		for (APlayerState* Entry : GS->PlayerArray)
+		{
+			auto* PS = Cast<AAshenRelayPlayerState>(Entry);
+			if (!PS || PS->GetPlayerSlot() < 0 || PS->IsDead() || !PS->GetPawn()) continue;
+			if (PS->GetPlayerSlot() == 0) Anchor = PS->GetPawn();
+			++Alive;
+		}
+		if (!Anchor || Alive != L.Capacity) { CancelCountdown(); return; }
+		L.Phase = ERelayMatchPhase::InCombat;
+		L.PhaseEndTime = 0;
+		RoundBoss = AAshenRelayBoss::SpawnEncounter(Anchor, 160.f);
+		if (!RoundBoss.IsValid()) { CancelCountdown(); return; }
+		GS->ForceNetUpdate();
+	}
+	if (L.Phase != ERelayMatchPhase::InCombat) return;
+
+	// All damage callbacks for this world tick have completed. Victory wins ties.
+	bool AllDead = true;
+	for (const APlayerState* Entry : GS->PlayerArray)
+	{
+		const auto* PS = Cast<AAshenRelayPlayerState>(Entry);
+		if (PS && PS->GetPlayerSlot() >= 0 && !PS->IsDead()) AllDead = false;
+	}
+	const bool Won = RoundBoss.IsValid() && RoundBoss->GetEnemyHealth() <= 0;
+	if (!Won && !AllDead && !bDisconnectLoss && RoundBoss.IsValid()) return;
+	L.Result = Won ? ERelayResult::Victory : ERelayResult::Defeat;
+	L.Phase = Won ? ERelayMatchPhase::Victory : ERelayMatchPhase::Defeat;
+	L.bSpecialVictory = Won && AllDead && !bDisconnectLoss;
+	for (auto& Seat : L.Seats) Seat.bReady = false;
+	for (auto& Timer : PendingRespawnTimers) GetWorldTimerManager().ClearTimer(Timer.Value);
+	PendingRespawnTimers.Reset();
+	if (RoundBoss.IsValid()) RoundBoss->Destroy();
+	RoundBoss.Reset();
+	GS->ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("Round settled Match=%d Victory=%d LastEmber=%d Disconnect=%d"), L.MatchId, Won, L.bSpecialVictory, bDisconnectLoss);
 }
 
 #if !UE_BUILD_SHIPPING

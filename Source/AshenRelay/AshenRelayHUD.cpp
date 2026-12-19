@@ -161,25 +161,35 @@ void AAshenRelayHUD::DrawHUD()
 	// Local player panel.
 	const float LeftX = 24.f;
 	const float PlayerPanelW = 330.f;
-	DrawPanel(LeftX, 24.f, PlayerPanelW, 92.f, FLinearColor(0.f, 0.f, 0.f, PanelAlpha));
-	DrawLabel(LeftX + 10.f, 30.f, FString::Printf(TEXT("Player %d%s"), Snapshot.LocalSlot,
-		Snapshot.LocalDead ? TEXT("  [DEAD]") : TEXT("")), White);
-	DrawBar(LeftX + 10.f, 56.f, 220.f, 12.f,
-		Snapshot.LocalMaxHealth > 0.f ? Snapshot.LocalHealth / Snapshot.LocalMaxHealth : 0.f, HealthColor);
-	DrawLabel(LeftX + 238.f, 51.f, FString::Printf(TEXT("HP %.0f/%.0f"), Snapshot.LocalHealth, Snapshot.LocalMaxHealth), White);
-	DrawBar(LeftX + 10.f, 80.f, 220.f, 10.f,
-		Snapshot.LocalMaxStamina > 0.f ? Snapshot.LocalStamina / Snapshot.LocalMaxStamina : 0.f, StaminaColor);
-	DrawLabel(LeftX + 238.f, 75.f, FString::Printf(TEXT("ST %.0f/%.0f"), Snapshot.LocalStamina, Snapshot.LocalMaxStamina), Dim);
+	const auto* MatchState = GetWorld()->GetGameState<AAshenRelayGameState>();
+	const bool Settled = MatchState && MatchState->ReadLobby().Result != ERelayResult::None;
+	if (!Settled && Snapshot.LocalSlot == INDEX_NONE)
+	{
+		DrawPanel(LeftX, 24.f, PlayerPanelW, 44.f, FLinearColor(0.f, 0.f, 0.f, PanelAlpha));
+		DrawLabel(LeftX + 10.f, 34.f, TEXT("Spectating"), White);
+	}
+	else if (!Settled)
+	{
+		DrawPanel(LeftX, 24.f, PlayerPanelW, 92.f, FLinearColor(0.f, 0.f, 0.f, PanelAlpha));
+		DrawLabel(LeftX + 10.f, 30.f, FString::Printf(TEXT("Player %d%s"), Snapshot.LocalSlot,
+			Snapshot.LocalDead ? TEXT("  [DEAD]") : TEXT("")), White);
+		DrawBar(LeftX + 10.f, 56.f, 220.f, 12.f,
+			Snapshot.LocalMaxHealth > 0.f ? Snapshot.LocalHealth / Snapshot.LocalMaxHealth : 0.f, HealthColor);
+		DrawLabel(LeftX + 238.f, 51.f, FString::Printf(TEXT("HP %.0f/%.0f"), Snapshot.LocalHealth, Snapshot.LocalMaxHealth), White);
+		DrawBar(LeftX + 10.f, 80.f, 220.f, 10.f,
+			Snapshot.LocalMaxStamina > 0.f ? Snapshot.LocalStamina / Snapshot.LocalMaxStamina : 0.f, StaminaColor);
+		DrawLabel(LeftX + 238.f, 75.f, FString::Printf(TEXT("ST %.0f/%.0f"), Snapshot.LocalStamina, Snapshot.LocalMaxStamina), Dim);
 
-	// Teammate panel.
-	DrawPanel(LeftX, 126.f, PlayerPanelW, 92.f, FLinearColor(0.f, 0.f, 0.f, PanelAlpha));
-	DrawLabel(LeftX + 10.f, 132.f, FString::Printf(TEXT("Teammate%s"), Snapshot.TeammateDead ? TEXT("  [DEAD]") : TEXT("")), White);
-	DrawBar(LeftX + 10.f, 158.f, 220.f, 12.f,
-		Snapshot.TeammateMaxHealth > 0.f ? Snapshot.TeammateHealth / Snapshot.TeammateMaxHealth : 0.f, HealthColor);
-	DrawLabel(LeftX + 238.f, 153.f, FString::Printf(TEXT("HP %.0f/%.0f"), Snapshot.TeammateHealth, Snapshot.TeammateMaxHealth), White);
-	DrawBar(LeftX + 10.f, 182.f, 220.f, 10.f,
-		Snapshot.TeammateMaxStamina > 0.f ? Snapshot.TeammateStamina / Snapshot.TeammateMaxStamina : 0.f, StaminaColor);
-	DrawLabel(LeftX + 238.f, 177.f, FString::Printf(TEXT("ST %.0f/%.0f"), Snapshot.TeammateStamina, Snapshot.TeammateMaxStamina), Dim);
+		// Teammate panel.
+		DrawPanel(LeftX, 126.f, PlayerPanelW, 92.f, FLinearColor(0.f, 0.f, 0.f, PanelAlpha));
+		DrawLabel(LeftX + 10.f, 132.f, FString::Printf(TEXT("Teammate%s"), Snapshot.TeammateDead ? TEXT("  [DEAD]") : TEXT("")), White);
+		DrawBar(LeftX + 10.f, 158.f, 220.f, 12.f,
+			Snapshot.TeammateMaxHealth > 0.f ? Snapshot.TeammateHealth / Snapshot.TeammateMaxHealth : 0.f, HealthColor);
+		DrawLabel(LeftX + 238.f, 153.f, FString::Printf(TEXT("HP %.0f/%.0f"), Snapshot.TeammateHealth, Snapshot.TeammateMaxHealth), White);
+		DrawBar(LeftX + 10.f, 182.f, 220.f, 10.f,
+			Snapshot.TeammateMaxStamina > 0.f ? Snapshot.TeammateStamina / Snapshot.TeammateMaxStamina : 0.f, StaminaColor);
+		DrawLabel(LeftX + 238.f, 177.f, FString::Printf(TEXT("ST %.0f/%.0f"), Snapshot.TeammateStamina, Snapshot.TeammateMaxStamina), Dim);
+	}
 
 	// Boss and performance panels form a second column when the viewport is wide enough;
 	// on narrow viewports (e.g. the floating PIE client window) they stack below the player panels.
@@ -193,7 +203,7 @@ void AAshenRelayHUD::DrawHUD()
 	const float PerfY = BossY + BossH + 10.f;
 
 	// Boss panel (only while a living Boss exists).
-	if (Snapshot.BossVisible)
+	if (!Settled && Snapshot.BossVisible)
 	{
 		DrawPanel(BossX, BossY, BossW, BossH, FLinearColor(0.f, 0.f, 0.f, PanelAlpha));
 		DrawLabel(BossX + 12.f, BossY + 6.f, FString::Printf(TEXT("Boss  HP %.0f/%.0f  Phase %d  %s"),
@@ -212,6 +222,62 @@ void AAshenRelayHUD::DrawHUD()
 				Snapshot.BossWarningSeconds, Snapshot.BossBreakProgress, Snapshot.BossBreakCount,
 				Snapshot.BossBreakInterrupted), Snapshot.BossWarningSeconds > 0.f ? WarnColor : Dim);
 		}
+	}
+
+	const auto* GS = GetWorld()->GetGameState<AAshenRelayGameState>();
+	if (GS && (Settled || !Snapshot.BossVisible))
+	{
+		const auto& L = GS->ReadLobby();
+		const bool Playing = L.Seats.IsValidIndex(Snapshot.LocalSlot);
+		const bool Finished = L.Result != ERelayResult::None;
+		const int32 Width = FMath::Min(460, FMath::Max(120, int32(SizeX - 48)));
+		int32 Confirmed = 0;
+		for (const auto& S : L.Seats)
+			if (Finished ? S.bRematch : S.bReady) ++Confirmed;
+		const auto* Away = L.Seats.FindByPredicate([](const auto& S){ return S.AwayUntil > 0; });
+		FString Title, Hint;
+		switch (L.Phase)
+		{
+		case ERelayMatchPhase::WaitingForPlayers:
+			Title = FString::Printf(TEXT("Waiting for players  %d/%d"), L.Combatants, L.Capacity);
+			break;
+		case ERelayMatchPhase::Preparing:
+			Title = FString::Printf(TEXT("Ready  %d/%d"), Confirmed, L.Capacity);
+			if (Playing) Hint = L.Seats[Snapshot.LocalSlot].bReady ? TEXT("Ready   [C] Cancel") : TEXT("[R] Ready");
+			break;
+		case ERelayMatchPhase::Countdown:
+			Title = FString::Printf(TEXT("Battle in %.1f s"), FMath::Max(0., L.PhaseEndTime - GS->GetServerWorldTimeSeconds()));
+			if (Playing) Hint = TEXT("[C] Cancel");
+			break;
+		case ERelayMatchPhase::InCombat: Title = TEXT("In combat"); break;
+		default:
+			Title = L.bSpecialVictory ? TEXT("余烬同归  /  Last Ember") : L.Result == ERelayResult::Victory ? TEXT("Victory") : TEXT("Defeat");
+			Hint = FString::Printf(TEXT("%s  %d/%d"), !Playing ? TEXT("Rematch") : L.Seats[Snapshot.LocalSlot].bRematch ? TEXT("Rematch confirmed") : TEXT("[Y] Rematch"), Confirmed, L.Capacity);
+			break;
+		}
+		if (Away) Hint += FString::Printf(TEXT("   Reconnect %.0fs"), FMath::Max(0., Away->AwayUntil - GS->GetServerWorldTimeSeconds()));
+		const float Height = Finished ? 88.f + 23.f * L.Seats.Num() : 66.f;
+		const float X = Finished ? (SizeX - Width) / 2.f : BossX;
+		const float Y = Finished ? FMath::Max(0.f, (Canvas->SizeY - Height) / 2.f) : BossY;
+		DrawPanel(X, Y, Width, Height, FLinearColor(0.02f, 0.025f, 0.04f, 0.96f));
+		DrawLabel(X+12, Y+8, FString::Printf(TEXT("#%d   %s"), L.MatchId, *Title), L.bSpecialVictory ? BrokenColor : White);
+		DrawLabel(X+12, Y+34, Hint, Dim);
+		if (Finished)
+		{
+			for (int32 I = 0; I < L.Seats.Num(); ++I)
+			{
+				const auto& S = L.Seats[I];
+				DrawLabel(X+12, Y+66+I*23, FString::Printf(TEXT("P%d   DMG %.0f   Assist %d   Break %d   Death %d"),
+					I, S.DamageDealt, S.BreakContributions, S.BreakTriggers, S.Deaths), White);
+			}
+			return;
+		}
+	}
+	if (GS && Snapshot.BossVisible)
+	{
+		const auto& L = GS->ReadLobby();
+		for (const auto& S : L.Seats)
+			if (S.AwayUntil > 0) DrawLabel(LeftX, 4, FString::Printf(TEXT("Reconnect %.1fs"), FMath::Max(0., S.AwayUntil - GS->GetServerWorldTimeSeconds())), WarnColor);
 	}
 
 	// Local performance panel.

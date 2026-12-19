@@ -281,13 +281,23 @@ COMMANDS = {
     "level_create": ("Create and open a new map at an unused path. Requires clean editor.", {"path":PATH}),
     "level_open": ("Open an existing map. Requires clean editor.", {"path":PATH}),
     "pie_snapshot": ("Read player IDs, network roles, positions and velocities per PIE world.", {}),
-    "pie_action": ("PIE only. Queue one owning-client action by slot, spawn one server fixture, or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include max health, stamina, dead.",
-                   {"slot":{"type":"integer","minimum":0,"maximum":1},
-                    "action":{"type":"string","enum":["read","move","dodge","lock","cycle","attack","target","combo","cancel","enemy","defeat_player","boss","boss_cover","retreat"]}}),
+    "pie_action": ("PIE only. Queue one owning-client action by slot (0-2, probe range), spawn one server fixture (boss/enemy/target, or target_side for a second lateral Lockable probe target beside target), or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include pawn name, max health, stamina, dead.",
+                   {"slot":{"type":"integer","minimum":0,"maximum":2},
+                    "action":{"type":"string","enum":["read","move","approach","dodge","lock","cycle","attack","target","target_side","combo","cancel","enemy","defeat_player","boss","boss_cover","retreat"]}}),
+    "pie_round_fixture": ("Isolated PIE only: simulate a seat leaving, returning or being replaced without dropping the socket, or inject simultaneous lethal damage to test Last Ember.",
+                          {"slot":{"type":"integer","minimum":0,"maximum":31},
+                           "scenario":{"type":"string","enum":["leave","return","replace","tie"]}}),
+    "pie_round": ("Send ready, cancel or rematch through the owning PIE client. Match ID is checked on the server. Slot -1 selects a single spectator.",
+                  {"slot":{"type":"integer","minimum":-1,"maximum":31},
+                   "match_id":{"type":"integer","minimum":0,"maximum":2147483647},
+                   "action":{"type":"string","enum":["ready","cancel","rematch"]}}),
+    "pie_lobby": ("Read replicated lobby phase, capacity, player slots and combat pawn ownership in every PIE world, including spectators.", {}),
     "pie_hud": ("PIE only. Read the last rendered local-client HUD snapshot per PIE world: player/teammate health and stamina, Boss bar, warning, break state, frame timing and ping.", {}),
-    "pie_screenshot": ("PIE only. Request one PNG of each selected client's game viewport render target on its next rendered frame (Canvas HUD included, no editor chrome). Files are written under Saved/Screenshots/WindowsEditor with the client slot in the name; poll for the file.", {}),
-    "pie_record": ("PIE only. Start a fixed-length PNG sequence of one client's game viewport render target (HUD included, no editor chrome) under Saved/Screenshots/Sequence/<name>/<name>_0000.png... Previous frames for that name are removed first. Poll for the last file to know it finished.",
+    "pie_screenshot": ("PIE only. Request one PNG of each selected client's game viewport render target on its next rendered frame (Canvas HUD included, no editor chrome). Files go under Saved/Screenshots/WindowsEditor/<run>/ (a fresh unique run folder unless run names one; existing files are never removed or overwritten); poll for each returned file.", {}),
+    "pie_record": ("PIE only. Start a fixed-length PNG sequence of one client's game viewport render target (HUD included, no editor chrome) under a new Saved/Screenshots/Sequence/<name>/<run>/<name>_0000.png directory. Validates the target client first; existing captures are never removed or overwritten and an explicit run must not exist. Returns the run directory and frame paths; poll for the last file to know it finished.",
                    {"slot":{"type":"integer","minimum":0,"maximum":1},"name":{"type":"string","pattern":r"^[A-Za-z0-9_-]{1,32}$"}}),
+    "pie_test_capture": ("D08-02 dev-only: while PIE is running, register one viewport capture (screenshot or 240-frame sequence) under Saved/AshenMCP/CaptureLifecycle/ and immediately request ending PIE. Inspect [AshenCapture] log lines for the release reason and active handler counts.",
+                         {"action":{"type":"string","enum":["screenshot","sequence"]}}),
     "pie_frame_stats": ("PIE only. Read per-world GameState frame timing (avg/p95/max ms, FPS, slow frames). Optionally reset the rolling window first.", {}),
     "pie_respawn": ("Ask PIE players to respawn through AshenRespawn. source=server calls the server controllers; source=client calls each owning client controller through the Server RPC.", {"source":{"type":"string","enum":["server","client"]}}),
     "pie_asc_activate": ("D03 probe: activate the strike ability on each server PlayerState in PIE against the other player's pawn.", {}),
@@ -332,9 +342,13 @@ def spec(name):
                          "description":"Capture only the client whose local player has this player slot."}
         props["name"] = {"type":"string", "pattern":r"^[A-Za-z0-9_-]{1,64}$",
                          "description":"File name prefix without slot; <name>_slot<N>.png. Omit for an unused AshenRelay_<index>_slot<N>.png."}
+        props["run"] = {"type":"string", "pattern":r"^[A-Za-z0-9_-]{1,64}$",
+                        "description":"Run folder under Saved/Screenshots/WindowsEditor; omit to allocate a new unique run folder. Reuse a run to group captures."}
     if name == "pie_record":
         props["interval"] = {"type":"number", "minimum":0.05, "maximum":5, "description":"Seconds between frames (default 0.15)."}
         props["frames"] = {"type":"integer", "minimum":1, "maximum":600, "description":"Number of PNG frames to capture (default 60)."}
+        props["run"] = {"type":"string", "pattern":r"^[A-Za-z0-9_-]{1,64}$",
+                        "description":"New run folder under Saved/Screenshots/Sequence/<name>; must not exist. Omit to allocate a unique folder."}
     return {"name":name, "description":description, "inputSchema":{
         "type":"object", "properties":props, "required":list(fields), "additionalProperties":False}}
 

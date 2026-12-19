@@ -1,4 +1,5 @@
 #include "AshenRelayBoss.h"
+#include "AshenRelayGameMode.h"
 #include "AshenRelay.h"
 #include "AshenRelayAttributeSet.h"
 #include "AshenRelayCharacter.h"
@@ -165,7 +166,10 @@ void AAshenRelayBoss::RecordThreat(AActor* Source, float Damage)
 {
 	auto* State = Cast<AAshenRelayPlayerState>(Source);
 	auto* Attacker = State ? Cast<AAshenRelayCharacter>(State->GetPawn()) : nullptr;
-	if (!HasAuthority() || !IsValid(Attacker) || Action == ERelayEnemyAction::Dead) return;
+	if (!HasAuthority() || !IsValid(Attacker)) return;
+	auto* Mode = GetWorld()->GetAuthGameMode<AAshenRelayGameMode>();
+	if (Mode) Mode->CreditHit(this, State, Damage, false, false);
+	if (Action == ERelayEnemyAction::Dead) return;
 	for (auto It = Threat.CreateIterator(); It; ++It)
 	{
 		if (!It.Key().IsValid()) It.RemoveCurrent();
@@ -179,7 +183,9 @@ void AAshenRelayBoss::RecordThreat(AActor* Source, float Damage)
 	if ((Action == ERelayEnemyAction::Quake || Action == ERelayEnemyAction::Cleave) && Now >= NextBreakAllowed)
 	{
 		PruneBreakContributors();
+		if (BreakContributors.Contains(Attacker)) return;
 		BreakContributors.Add(Attacker);
+		if (Mode) Mode->CreditHit(this, State, 0, true, BreakContributors.Num() >= RequiredBreakContributors);
 		const int32 Count = BreakContributors.Num();
 		if (BreakProgress != Count)
 		{

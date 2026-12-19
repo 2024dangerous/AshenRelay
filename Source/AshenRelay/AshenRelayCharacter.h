@@ -128,6 +128,7 @@ public:
 
 private:
 	double ProbeMoveUntil = 0.0;
+	double ProbeApproachUntil = 0.0;
 	int32 PlayedAttacks = 0;
 	int32 PlayedHits = 0;
 public:

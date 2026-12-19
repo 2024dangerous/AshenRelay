@@ -18,6 +18,8 @@
 #include "AshenRelayGameplayTags.h"
 #include "AshenRelayCombatStatics.h"
 #include "AshenRelayProbeTarget.h"
+#include "AshenRelayGameMode.h"
+#include "AshenRelayGameState.h"
 #include "AshenRelayEnemy.h"
 #include "AshenRelayBoss.h"
 #include "Components/BoxComponent.h"
@@ -122,8 +124,8 @@ void AAshenRelayCharacter::TryBindAbilitySystem()
 		// PlayerState::BindAbilitySystemToAvatar validates that this pawn carries that PlayerState, calls
 		// InitAbilityActorInfo(PlayerState, this) only when the binding changed, and grants starter abilities once.
 		RelayPlayerState->BindAbilitySystemToAvatar(this);
-		// OnRep_IsDead can precede the pawn reference on a late-joining client.
-		if (!HasAuthority() && RelayPlayerState->IsDead())
+		// Late replication or a reconnect during the death delay can bind a new pawn to a dead state.
+		if (RelayPlayerState->IsDead())
 		{
 			ApplyDeadState(true);
 		}
@@ -339,7 +341,8 @@ bool AAshenRelayCharacter::CanPerformGroundAction() const
 {
 	const auto* State = GetPlayerState<AAshenRelayPlayerState>();
 	const auto* ASC = GetAbilitySystemComponent();
-	return HasAuthority() && Controller && State && !State->IsDead() && ASC && ASC->GetAvatarActor() == this
+	const auto* GS = GetWorld()->GetGameState<AAshenRelayGameState>();
+	return HasAuthority() && (!GS || GS->ReadLobby().Result == ERelayResult::None) && Controller && State && !State->IsDead() && ASC && ASC->GetAvatarActor() == this
 		&& GetCharacterMovement()->IsMovingOnGround()
 		&& !ASC->HasMatchingGameplayTag(AshenRelayGameplayTags::State_Dead)
 		&& !ASC->HasMatchingGameplayTag(AshenRelayGameplayTags::State_Downed)
@@ -599,14 +602,26 @@ void AAshenRelayCharacter::CycleLock()
 	{
 		return;
 	}
-	TArray<APawn*> Candidates;
+	// D02-01: Lockable non-player targets (enemies, probe targets) take priority; living teammates are only
+	// a fallback when no such target is in range. Camera lock still stays local to the owning client.
+	TArray<APawn*> EnemyCandidates;
+	TArray<APawn*> TeammateCandidates;
 	for (TActorIterator<APawn> It(GetWorld()); It; ++It)
 	{
-		if (IsLockCandidate(*It))
+		if (!IsLockCandidate(*It))
 		{
-			Candidates.Add(*It);
+			continue;
+		}
+		if (It->GetPlayerState<AAshenRelayPlayerState>() != nullptr)
+		{
+			TeammateCandidates.Add(*It);
+		}
+		else
+		{
+			EnemyCandidates.Add(*It);
 		}
 	}
+	TArray<APawn*>& Candidates = EnemyCandidates.IsEmpty() ? TeammateCandidates : EnemyCandidates;
 	if (Candidates.IsEmpty())
 	{
 		ReleaseCameraLock();
@@ -640,6 +655,11 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 	if (GetWorld()->WorldType != EWorldType::PIE)
 	{
 		return false;
+	}
+	if (Action == TEXT("boss") || Action == TEXT("boss_cover") || Action == TEXT("enemy") || Action == TEXT("target") || Action == TEXT("target_side"))
+	{
+		auto* Mode = GetWorld()->GetAuthGameMode<AAshenRelayGameMode>();
+		if (!Mode || !Mode->AllowsDebugEncounter()) return false;
 	}
 	if (Action == TEXT("boss") || Action == TEXT("boss_cover"))
 	{
@@ -683,18 +703,26 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 		}
 		return AAshenRelayEnemy::SpawnFacing(this) != nullptr;
 	}
-	if (Action == TEXT("target"))
+	if (Action == TEXT("target") || Action == TEXT("target_side"))
 	{
 		if (!HasAuthority())
 		{
 			return false;
 		}
+		int32 ExistingTargets = 0;
 		for (TActorIterator<AAshenRelayProbeTarget> It(GetWorld()); It; ++It)
+		{
+			++ExistingTargets;
+		}
+		// "target" is the single standard forward fixture; "target_side" adds one lateral lock-cycle fixture beside it.
+		if ((Action == TEXT("target") && ExistingTargets > 0) || (Action == TEXT("target_side") && ExistingTargets != 1))
 		{
 			return false;
 		}
-		return GetWorld()->SpawnActor<AAshenRelayProbeTarget>(
-			GetActorLocation() + GetActorForwardVector() * 135.f, GetActorRotation()) != nullptr;
+		const FVector Offset = Action == TEXT("target")
+			? GetActorForwardVector() * 135.f
+			: GetActorForwardVector() * 135.f + GetActorRightVector() * 450.f;
+		return GetWorld()->SpawnActor<AAshenRelayProbeTarget>(GetActorLocation() + Offset, GetActorRotation()) != nullptr;
 	}
 	if (!IsLocallyControlled() || GetNetMode() != NM_Client)
 	{
@@ -704,7 +732,8 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, Action]()
 	{
 		if (!IsLocallyControlled()) return;
-		if (Action == TEXT("move")) ProbeMoveUntil = GetWorld()->GetTimeSeconds() + 0.6;
+		if (Action == TEXT("approach")) ProbeApproachUntil = GetWorld()->GetTimeSeconds() + 3.0;
+		else if (Action == TEXT("move")) ProbeMoveUntil = GetWorld()->GetTimeSeconds() + 0.6;
 		else if (Action == TEXT("dodge")) RequestDodge();
 		else if (Action == TEXT("retreat")) ServerDodge(-GetActorForwardVector());
 		else if (Action == TEXT("lock")) ToggleLock();
@@ -731,6 +760,16 @@ void AAshenRelayCharacter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 #if WITH_EDITOR
+	if (IsLocallyControlled() && GetWorld()->GetTimeSeconds() < ProbeApproachUntil)
+	{
+		for (TActorIterator<AAshenRelayBoss> It(GetWorld()); It; ++It)
+		{
+			const FVector Offset = It->GetActorLocation() - GetActorLocation();
+			if (Offset.Size2D() > 145.f) AddMovementInput(Offset.GetSafeNormal2D());
+			else ProbeApproachUntil = 0;
+			break;
+		}
+	}
 	if (IsLocallyControlled() && GetWorld()->GetTimeSeconds() < ProbeMoveUntil)
 	{
 		DoMove(0.f, 1.f);

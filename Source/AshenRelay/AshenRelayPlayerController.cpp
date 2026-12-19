@@ -15,6 +15,8 @@
 #include "AshenRelayBoss.h"
 #include "AshenRelayEnemy.h"
 #include "AshenRelayGameMode.h"
+#include "AshenRelayGameState.h"
+#include "Components/InputComponent.h"
 #include "AshenRelayHUD.h"
 #include "AshenRelayPlayerState.h"
 #include "EngineUtils.h"
@@ -143,9 +145,33 @@ void AAshenRelayPlayerController::PlayerTick(float DeltaTime)
 	}
 }
 
+void AAshenRelayPlayerController::SendRoundInput(uint8 Action)
+{
+	if (const auto* GS = GetWorld()->GetGameState<AAshenRelayGameState>())
+		RequestRoundAction(GS->GetLobbyState().MatchId, Action);
+}
+
+void AAshenRelayPlayerController::RequestRoundAction(int32 MatchId, uint8 Action)
+{
+	if (!IsLocalController()) return;
+	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, MatchId, Action]()
+	{
+		ServerRoundAction(MatchId, Action);
+	}));
+}
+
+void AAshenRelayPlayerController::ServerRoundAction_Implementation(int32 MatchId, uint8 Action)
+{
+	if (auto* Mode = GetWorld()->GetAuthGameMode<AAshenRelayGameMode>())
+		Mode->RequestRound(this, MatchId, Action);
+}
+
 void AAshenRelayPlayerController::SetupInputComponent()
 {
 	Super::SetupInputComponent();
+	InputComponent->BindKey(EKeys::R, IE_Pressed, this, &AAshenRelayPlayerController::ReadyInput);
+	InputComponent->BindKey(EKeys::C, IE_Pressed, this, &AAshenRelayPlayerController::CancelInput);
+	InputComponent->BindKey(EKeys::Y, IE_Pressed, this, &AAshenRelayPlayerController::RematchInput);
 
 	// only add IMCs for local player controllers
 	if (IsLocalPlayerController())
@@ -267,7 +293,7 @@ void AAshenRelayPlayerController::ServerAshenRespawn_Implementation()
 	// Uses "this" (the RPC's owning controller) instead of a client-supplied target, so a client can only respawn itself.
 	if (AAshenRelayGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<AAshenRelayGameMode>() : nullptr)
 	{
-		GameMode->RespawnPlayer(this);
+		if (GameMode->AllowsDebugEncounter()) GameMode->RespawnPlayer(this);
 	}
 #endif
 }
@@ -301,6 +327,8 @@ void AAshenRelayPlayerController::ServerAshenBoss_Implementation()
 	{
 		return;
 	}
+	const auto* Mode = GetWorld()->GetAuthGameMode<AAshenRelayGameMode>();
+	if (!Mode || !Mode->AllowsDebugEncounter()) return;
 	APawn* SpawnPawn = GetPawn();
 	if (!SpawnPawn)
 	{

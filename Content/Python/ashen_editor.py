@@ -1,6 +1,9 @@
 """UE 5.8 graph, asset, scene and network operations."""
 import unreal
 import math
+import re
+import time
+import uuid
 from pathlib import Path
 from collections import Counter
 from ashen_blueprints import LIB, ASSETS, load_bp, project_asset
@@ -737,7 +740,7 @@ def pie_action(slot, action):
             local = pawn.is_locally_controlled()
             authority = pawn.get_local_role() == unreal.NetRole.ROLE_AUTHORITY
             lock = pawn.get_probe_lock()
-            row = {"slot": state.get_player_slot(), "local": local, "server": authority,
+            row = {"pawn": pawn.get_name(), "slot": state.get_player_slot(), "local": local, "server": authority,
                    "swings": pawn.get_probe_swing_count(), "step": pawn.get_probe_combo_step(),
                    "clips": pawn.get_probe_attack_clips(), "hits": pawn.get_probe_hit_clips(),
                    "temp": state.get_temporary_state_tag_count(), "ping_ms": state.get_ping_in_milliseconds(),
@@ -749,7 +752,7 @@ def pie_action(slot, action):
                 camera = pawn.get_component_by_class(unreal.CameraComponent)
                 row.update(control=pawn.get_control_rotation().yaw, camera=camera.get_world_rotation().yaw)
             rows.append(row)
-            if row["slot"] == slot and (authority if action in ("target", "enemy", "defeat_player", "boss", "boss_cover") else local and not authority):
+            if row["slot"] == slot and (authority if action in ("target", "target_side", "enemy", "defeat_player", "boss", "boss_cover") else local and not authority):
                 owners.append(pawn)
         worlds[world.get_path_name()] = rows
     if action == "defeat_player":
@@ -794,6 +797,44 @@ def hud_snapshot():
     return result
 
 
+def request_round(slot, match_id, action):
+    owners = []
+    for world in unreal.EditorLevelLibrary.get_pie_worlds(True):
+        if unreal.GameplayStatics.get_game_mode(world) is not None:
+            continue
+        pc = unreal.GameplayStatics.get_player_controller(world, 0)
+        if pc and pc.player_state and pc.player_state.get_player_slot() == slot:
+            owners.append(pc)
+    if len(owners) != 1:
+        raise RuntimeError(f"Expected one client for slot {slot}, found {len(owners)}")
+    owners[0].request_round_action(match_id, {"cancel": 0, "ready": 1, "rematch": 2}[action])
+    return {"queued": True, "match_id": match_id, "slot": slot, "action": action}
+
+
+def lobby_snapshot():
+    """Read PlayerStates directly: spectators have no combat Character."""
+    result = {}
+    for world in unreal.EditorLevelLibrary.get_pie_worlds(True):
+        actors = unreal.GameplayStatics.get_all_actors_of_class
+        state = next((g for g in actors(world, unreal.GameStateBase) if hasattr(g, "get_lobby_state")), None)
+        if state is None:
+            raise RuntimeError("AshenRelay lobby unavailable in " + world.get_path_name())
+        lobby = state.get_lobby_state()
+        pawns = {p.player_state: p.get_name() for p in actors(world, unreal.Character) if p.player_state}
+        players = [{"id": p.player_id, "slot": p.get_player_slot(), "character": pawns.get(p)}
+                   for p in actors(world, unreal.PlayerState) if hasattr(p, "get_player_slot")]
+        result[world.get_path_name()] = {
+            "server": unreal.GameplayStatics.get_game_mode(world) is not None,
+            "match_id": lobby.match_id, "result": lobby.result.name,
+            "special": lobby.special_victory, "deadline": lobby.phase_end_time,
+            "seats": [{"ready": s.ready, "rematch": s.rematch, "away": s.away_until,
+                       "damage": s.damage_dealt, "contributions": s.break_contributions,
+                       "triggers": s.break_triggers, "deaths": s.deaths} for s in lobby.seats],
+            "phase": lobby.phase.name, "capacity": lobby.capacity, "combatants": lobby.combatants,
+            "players": sorted(players, key=lambda p: p["id"])}
+    return result
+
+
 def frame_stats(reset=False):
     """D07: read per-world GameState rolling frame timing; optionally clear it first."""
     result = {}
@@ -812,11 +853,31 @@ def frame_stats(reset=False):
     return result
 
 
-def pie_screenshot(slot=None, name=None):
-    """D08: capture a PNG of each PIE client's game viewport render target (Canvas HUD included) on its next rendered frame."""
-    results = []
-    folder = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "Screenshots" / "WindowsEditor"
-    folder.mkdir(parents=True, exist_ok=True)
+def _capture_base(kind):
+    saved = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+    return saved / "Screenshots" / kind
+
+
+def _new_capture_run(base, run=None):
+    """Allocate a fresh run directory; an explicit run id must not already exist, and old captures are never reused or cleared."""
+    if run is not None:
+        if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run):
+            raise ValueError("Invalid capture run id")
+        folder = base / run
+        if folder.exists():
+            raise RuntimeError("Capture run directory already exists: " + str(folder))
+        return folder
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for _ in range(64):
+        folder = base / f"{stamp}-{uuid.uuid4().hex[:8]}"
+        if not folder.exists():
+            return folder
+    raise RuntimeError("Unable to allocate a new capture run directory under " + str(base))
+
+
+def _local_pie_clients():
+    """Return (world, player_slot) for each PIE client world with a locally controlled player."""
+    clients = []
     for world in unreal.EditorLevelLibrary.get_pie_worlds(True):
         if unreal.GameplayStatics.get_game_mode(world) is not None:
             continue
@@ -829,8 +890,25 @@ def pie_screenshot(slot=None, name=None):
             continue
         state = local.player_state
         player_slot = state.get_player_slot() if hasattr(state, "get_player_slot") else -1
-        if slot is not None and player_slot != slot:
-            continue
+        clients.append((world, player_slot))
+    return clients
+
+
+def pie_screenshot(slot=None, name=None, run=None):
+    """D08: capture a PNG of each selected PIE client's viewport into a new or explicit run folder; never deletes or overwrites files."""
+    targets = [(world, player_slot) for world, player_slot in _local_pie_clients()
+               if slot is None or player_slot == slot]
+    if not targets:
+        raise RuntimeError("No local PIE client found for capture")
+    base = _capture_base("WindowsEditor")
+    if run is not None:
+        if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run):
+            raise ValueError("Invalid capture run id")
+        folder = base / run
+    else:
+        folder = _new_capture_run(base)
+    planned = []
+    for world, player_slot in targets:
         if name is not None:
             target = folder / f"{name}_slot{player_slot}.png"
         else:
@@ -840,57 +918,97 @@ def pie_screenshot(slot=None, name=None):
                 if not target.exists():
                     break
                 index += 1
+        if target.exists() or any(target == existing for existing, _, _ in planned):
+            raise RuntimeError("Screenshot file already exists: " + str(target))
+        planned.append((target, world, player_slot))
+    folder.mkdir(parents=True, exist_ok=True)
+    results = []
+    for target, world, player_slot in planned:
         captured = unreal.AshenBridgeLibrary.capture_viewport(world, str(target))
         if not captured:
             raise RuntimeError("Viewport capture unavailable for " + world.get_path_name())
-        results.append({"world": world.get_path_name(), "slot": player_slot, "file": captured})
-    if not results:
-        raise RuntimeError("No local PIE client found for capture")
+        results.append({"world": world.get_path_name(), "slot": player_slot,
+                        "file": captured, "directory": str(folder)})
     return results
 
 
-def record_pie(slot, name, interval=0.15, frames=60):
-    """D08: capture a fixed-length PNG sequence from one PIE client's game viewport (HUD included)."""
-    folder = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "Screenshots" / "Sequence" / name
+def record_pie(slot, name, interval=0.15, frames=60, run=None):
+    """D08: capture a fixed-length PNG sequence into a fresh run folder after the target client has been verified."""
+    target = next(((world, player_slot) for world, player_slot in _local_pie_clients()
+                   if player_slot == slot), None)
+    if target is None:
+        raise RuntimeError("No local PIE client found for recording")
+    world, player_slot = target
+    folder = _new_capture_run(_capture_base("Sequence") / name, run)
     folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob(f"{name}_*.png"):
-        old.unlink()
-    for world in unreal.EditorLevelLibrary.get_pie_worlds(True):
-        if unreal.GameplayStatics.get_game_mode(world) is not None:
-            continue
-        local = None
-        for pawn in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Character):
-            if pawn.is_locally_controlled() and pawn.player_state is not None:
-                local = pawn
-                break
-        if local is None:
-            continue
-        state = local.player_state
-        player_slot = state.get_player_slot() if hasattr(state, "get_player_slot") else -1
-        if player_slot != slot:
-            continue
-        requested = unreal.AshenBridgeLibrary.capture_viewport_sequence(world, str(folder), name, float(interval), int(frames))
+    requested = unreal.AshenBridgeLibrary.capture_viewport_sequence(
+        world, str(folder), name, float(interval), int(frames))
+    if requested <= 0:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+        raise RuntimeError("Viewport sequence capture unavailable for " + world.get_path_name())
+    return {"world": world.get_path_name(), "slot": player_slot, "directory": str(folder), "prefix": name,
+            "run": folder.name, "frames": requested, "interval": interval,
+            "first": str(folder / f"{name}_0000.png"),
+            "last": str(folder / f"{name}_{requested - 1:04d}.png")}
+
+
+def capture_exit_test(action):
+    """D08-02 dev-only: register a viewport capture in the running PIE then immediately request ending PIE."""
+    if action not in ("screenshot", "sequence"):
+        raise ValueError("Unsupported capture test action")
+    targets = _local_pie_clients()
+    if not targets:
+        raise RuntimeError("No local PIE client found for capture test")
+    world, slot = targets[0]
+    root = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AshenMCP" / "CaptureLifecycle"
+    folder = root / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    folder.mkdir(parents=True, exist_ok=True)
+    if action == "screenshot":
+        target = folder / f"exit_slot{slot}.png"
+        requested = unreal.AshenBridgeLibrary.capture_viewport(world, str(target))
+        if not requested:
+            raise RuntimeError("Viewport capture unavailable for " + world.get_path_name())
+        result = {"action": action, "world": world.get_path_name(), "slot": slot,
+                  "file": requested, "directory": str(folder)}
+    else:
+        frames = 240
+        requested = unreal.AshenBridgeLibrary.capture_viewport_sequence(world, str(folder), "exit", 0.04, frames)
         if requested <= 0:
             raise RuntimeError("Viewport sequence capture unavailable for " + world.get_path_name())
-        return {"world": world.get_path_name(), "slot": player_slot, "directory": str(folder), "prefix": name,
-                "frames": requested, "interval": interval,
-                "first": str(folder / f"{name}_0000.png"),
-                "last": str(folder / f"{name}_{requested - 1:04d}.png")}
-    raise RuntimeError("No local PIE client found for recording")
+        result = {"action": action, "world": world.get_path_name(), "slot": slot, "directory": str(folder),
+                  "prefix": "exit", "frames": requested, "first": str(folder / "exit_0000.png")}
+    unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).editor_request_end_play()
+    result["exit_requested"] = True
+    return result
 
 
 def execute(name, args):
     ashen_commands.validate(name, args)
     if name == "pie_action":
         return pie_action(**args)
+    if name == "pie_round_fixture":
+        modes = [unreal.GameplayStatics.get_game_mode(w) for w in unreal.EditorLevelLibrary.get_pie_worlds(True)]
+        servers = [m for m in modes if m and hasattr(m, "probe_round")]
+        if len(servers) != 1 or not servers[0].probe_round(args["scenario"], args["slot"]):
+            raise RuntimeError("Round fixture rejected")
+        return {"simulated": args["scenario"], "slot": args["slot"]}
+    if name == "pie_round":
+        return request_round(**args)
+    if name == "pie_lobby":
+        return lobby_snapshot()
     if name == "pie_hud":
         return hud_snapshot()
     if name == "pie_frame_stats":
         return frame_stats(bool(args.get("reset", False)))
     if name == "pie_screenshot":
-        return pie_screenshot(args.get("slot"), args.get("name"))
+        return pie_screenshot(args.get("slot"), args.get("name"), args.get("run"))
     if name == "pie_record":
-        return record_pie(args["slot"], args["name"], args.get("interval", 0.15), args.get("frames", 60))
+        return record_pie(args["slot"], args["name"], args.get("interval", 0.15), args.get("frames", 60), args.get("run"))
+    if name == "pie_test_capture":
+        return capture_exit_test(args["action"])
     if name == "world_settings":
         return read_world_settings()
     if name == "set_world_game_mode":

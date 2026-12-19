@@ -70,6 +70,20 @@ public:
 	 */
 	virtual void AcknowledgePossession(APawn* P) override;
 
+	// 0 = cancel, 1 = ready, 2 = rematch. Never accept a caller-supplied seat.
+	UFUNCTION(BlueprintCallable, Category="AshenRelay|Flow")
+	void RequestRoundAction(int32 MatchId, uint8 Action);
+
+private:
+	void SendRoundInput(uint8 Action);
+	void ReadyInput() { SendRoundInput(1); }
+	void CancelInput() { SendRoundInput(0); }
+	void RematchInput() { SendRoundInput(2); }
+
+	UFUNCTION(Server, Reliable)
+	void ServerRoundAction(int32 MatchId, uint8 Action);
+public:
+
 	/**
 	 *  Development console command (Exec): "AshenRespawn" in a client console asks the server to respawn
 	 *  a living pawn only on non-shipping servers started with -AshenAllowManualRespawn.

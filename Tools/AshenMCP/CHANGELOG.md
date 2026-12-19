@@ -2,6 +2,42 @@
 
 按发布版本倒序记录。功能批次与版本号分别跟踪，见 [ROADMAP.md](ROADMAP.md)。早期条目依据项目会话记录回填，工具数只列有记录的版本。
 
+## 2.0.0-beta.26 · 2026-12-20 · D09 正式对局
+
+- initialize 和 tools/list 返回 beta.26、238 个工具。需要重新构建游戏模块、重启编辑器与工具服务。Content/Python 增加命令定义、分发、PIE 白名单与席位快照，Tools/AshenMCP 的 server 和 diagnostics 执行多阶段检查。
+- `pie_lobby {}` 读取 MatchId、阶段、服务器截止时间、结果、特殊胜利、每席准备/再战/重连时刻与四项统计。`pie_round {"slot":0,"match_id":1,"action":"ready"}` 走拥有客户端，操作可改为 cancel 或 rematch。slot=-1 只适用于恰有一位旁观者。queued 表示已排队，请读回状态核对服务端是否接受。
+- `pie_test_rounds {}` 要求干净 L_ProvingGround，关闭调试生成，单进程 Play As Client × 2。取消一次倒计时，再按胜、负、胜完成三局。pie_action 的 approach 通过客户端 AddMovementInput 接近 Boss，combo 通过角色普攻入口触发。没有直接生成 Boss、传送、注入伤害或补血。验证重复及旧局请求、身份、唯一 Boss、生命、统计清零与结算同步。最终构建两场胜利各累计 135+105=240 实际伤害，两人均贡献破防，第二局各死亡一次。结果见本机 d09final-*-pie_test_rounds.json。
+- `pie_round_fixture {"slot":1,"scenario":"leave"}` 仅限隔离 PIE，另支持 return、replace、tie。服务端模拟保留原席、相同身份返回、不同身份加入或注入同帧致死。调用会改变对局。`pie_test_round_edges {}` 串行检查取消、恢复死亡、特殊胜利、补位、战斗锁席、10 秒超时判负。模拟保留真实连接，不能证明真实断线后身份不变。
+- 最终构建 pie_test_round_edges 通过。倒计时离场取消、同身份返回、死亡期间保留 0 血再按时重生、Last Ember 及锁存、换人和战斗锁席均通过，超时观察约 10.28 秒（含轮询）。客户端接入、同帧互杀与旁观再战在三客户端 PIE 另测。三端与四端均指同进程世界，未做弱网、独立 DS、打包或真人按键验收。
+
+## 2.0.0-beta.25 · 2026-12-20 · D09-01a 参战与旁观检查
+
+- 新增只读 `pie_lobby {}`。更新 Content/Python 的命令、分发和 PIE 白名单，服务版本见 server.py。initialize 与 tools/list 实测 beta.25、234 个工具。需加载带 GetLobbyState 的游戏模块。
+- 复测方法：L_ProvingGround 用 Play As Client、单进程，分别设 1、2、3 个客户端，play 后等复制稳定，调用 pie_lobby 和 pie_hud，stop 后查 status 与 dirty_packages。默认 2 席，单人 WAITING_FOR_PLAYERS，满员 PREPARING。三客户端时四个世界应有相同玩家 ID 与槽位，第三人 slot=-1、character=null，HUD 每端只统计两名参战者。角色对象名允许因世界而异。
+- 实测单人等待与三客户端旁观符合预期。第三人无攻击入口，服务端手动重生后仍无战斗角色。diagnostics.py 的 pie_test_respawn 原先要求 3 秒自动重生后仍有冷却，切换到 5 秒后两名玩家均已自然归零。现在检查死亡中冷却递减、重生时到期、手动重生仍保留未到期冷却。双客户端重跑通过，观察到替换约 5.20 秒（含轮询）。未覆盖真实重连、非默认人数和独立 DS。
+
+## 2.0.0-beta.24 · 2026-12-20 · D02-01 敌人优先锁定与 pie_test_lock
+
+- initialize / tools/list 实测 233 个工具。新增 `pie_test_lock`（D02-01：干净双人 PIE 一轮验证：无敌人时锁定存活队友；存在两个 `Lockable` 靶（`target` 正前方 135 cm + `target_side` 前方 135 cm 再向右 450 cm，后者比约 447 cm 的队友更远）时锁定与循环只在靶子间并跳过队友、镜头 yaw 变化、控制旋转与其他客户端镜头不变、再次循环回绕、解锁释放；结束停 PIE 并核对地图恢复）。`pie_action` 增加 `target_side` 动作（仅 `WITH_EDITOR` 探针：`target` 已存在时再放一个横向靶），玩家行新增 `pawn` 名称字段。
+- 玩法（用户 2026-12-20 确认 D02-01 选 A：敌人优先、无敌人回退队友）：`AAshenRelayCharacter::CycleLock` 改为优先收集 `Lockable` 非玩家候选（敌人、探针靶），仅当没有此类候选时才回退到存活队友；`ToggleLock`/`ReleaseCameraLock`、镜头仅本地、目标死亡释放等其余行为不变。需重建 `AshenRelay` 游戏模块（`Source/AshenRelay/AshenRelayCharacter.cpp`，桥接插件无需重建）。
+- 实测（真实编辑器，双客户端单进程 PIE，`L_ProvingGround`）：`pie_test_lock` passed=true、0 issues、7.5 s：无敌人时锁定 `BP_AshenRelayCharacter_C_1`（镜头 yaw 0→162.2°，控制 0°）；双靶时锁 `AshenRelayProbeTarget_0`（135 cm），`cycle` 到 `AshenRelayProbeTarget_1`（约 470 cm，跳过更近的队友），镜头 0→70.1°，再 `cycle` 回 `ProbeTarget_0`（3.2°），解锁释放，全程控制旋转 0°、其他客户端镜头不变。回归 `pie_test_actions` passed=true、0 issues（用例改为“无敌人锁队友、单靶 cycle 不切队友”）、`pie_test_enemy` passed=true、0 issues（敌人锁定/死亡释放）。报告 `Saved/AshenMCP/Reports/d02-01-*.json`（本地不入库）。
+- 构建：`AshenRelayCharacter.cpp` 单独编译通过但链接后 DLL 未含新代码（模块 unity 构建只链接 `Module.AshenRelay.cpp.obj`）；改为编译 `Module.AshenRelay.cpp`（exit 0）再 `link.exe @UnrealEditor-AshenRelay.dll.rsp`（exit 0），`UnrealEditor-AshenRelay.dll` 更新并含 `target_side`，编辑器加载后生效。
+- 未覆盖：真实敌人与更近队友的优先级只由 `pie_test_lock` 的双靶距离证明（`pie_test_enemy` 覆盖真实敌人锁定与死亡释放）；目标离场/无敌人自动释放未单独断言；弱网/独立 DS 不在本轮。
+
+## 2.0.0-beta.23 · 2026-12-20 · D08-02 采集回调生命周期清理与三客户端探针范围
+
+- initialize / tools/list 实测 232 个工具。新增 `pie_test_capture`（仅编辑器 PIE 调试，`action=screenshot|sequence`：对第一个本地 PIE 客户端注册一次截图或 240 帧/0.04 s 序列，输出到 `Saved/AshenMCP/CaptureLifecycle/<stamp>-<8hex>/`，随后立即调用 `editor_request_end_play()` 并返回 `exit_requested=true`，用于核对回调清理）。`pie_action` 的 `slot` schema 上限由 1 扩到 2，仅用于三客户端观察，不改变玩法/准入/HUD/破防规则。`init_unreal.py` PIE 放行名单加入 `pie_test_capture`。
+- D08-02：重写 `AshenMCPBridge` 采集生命周期（`Plugins/AshenMCPBridge/Source/AshenMCPBridge/Private/AshenBridgeLibrary.cpp`）。采集请求状态显式追踪（活动请求/待解绑队列）；模块 `FAshenMCPBridgeModule` 启动时绑定 `FWorldDelegates::OnWorldCleanup`，世界清理时同步释放该世界的活动采集、取消并解绑待解绑 ticker；正常完成/已渲染的采集通过 `FTSTicker` 延后一帧解绑并记录句柄；模块关闭时取消待解绑 ticker 并释放全部采集。每次 `register`/`release`/`unbind` 输出 `[AshenCapture] Event=... Kind=... Reason=requested|rendered|completed|world_cleanup|deferred|module_shutdown ... ActiveRequests=... ActiveSequences=... PendingUnbinds=... BoundHandlers=...`。需要重建 `AshenMCPBridge` 并重启编辑器。
+- 实测（真实编辑器，双客户端单进程 PIE，`L_ProvingGround`，`-NoLiveCoding -AshenAllowManualRespawn`；本地脚本与报告在 `Saved/AshenMCP`，不入库）：`Saved/AshenMCP/d08_02_lifecycle_test.py` 77 项检查通过（`Saved/AshenMCP/Reports/d08-02-lifecycle.json`）。正常完成：截图 `register→release rendered(PendingUnbinds=1)→unbind deferred`，8 帧序列 `register→release completed→unbind deferred`，PIE 继续运行。`pie_test_capture screenshot`：请求后 0.23 s 结束 PIE，截图在退出前完成渲染，随后待解绑被世界清理取消并 `unbind world_cleanup`，退出后无新文件。`pie_test_capture sequence`：0.22 s 结束 PIE，仅 1 帧落盘，`release world_cleanup` 同步解绑，退出后 0 写入。重进 PIE 后 `pie_record`（200 帧）中途 `stop`：0.3 s 结束，5 帧，`release world_cleanup`，退出后 0 写入。全程 `module_start` 仅 1 次、无 `module_shutdown`，每次采集末行 `ActiveRequests=0 ActiveSequences=0 PendingUnbinds=0 BoundHandlers=0`，旧 `Saved/Screenshots` 与 `CaptureLifecycle` 文件哈希不变，日志无 Fatal/Ensure/Error。`pie_test_demo` 回归 passed=true、0 issues（6 张截图 + 76 帧、20 条采集事件最终计数归零，`Reports/d08-02-reg-pie_test_demo.json`）。
+- 构建记录：本机 UBT（`-NoUBA -MaxParallelActions=6`）在 UBA 执行器下对 `cl.exe`/`link.exe` 报 `Exited with error code 5` 且无编译诊断；按 UBT 生成的 `.rsp` 手动执行 `cl.exe` 与 `link.exe` 成功（`Saved/AshenMCP/Reports/d08-02-ubt*.log`），编辑器载入新 `UnrealEditor-AshenMCPBridge.dll` 并输出 `[AshenCapture] Event=module_start`。
+- 未覆盖：模块卸载（`ShutdownModule`/安全解绑关闭路径）未在真实编辑器触发热卸载；错误地图/脏资源等前置不在本条目；未重新验证独立 DS/打包；`[AshenCapture]` 日志与 `pie_test_capture` 仅为编辑器开发验收，不影响 Shipping 玩法。
+
+## 2.0.0-beta.22 · 2026-12-20 · D08-01 采集输出隔离与旧素材保护
+
+- initialize / tools/list 实测仍为 231 个工具。修复 D08-01：`pie_screenshot`（可选 `slot`、`name`、`run`）与 `pie_record`（`slot`、`name` 必填，可选 `interval`、`frames`、`run`）先确认 PIE 本地目标客户端，再写入新目录，不再删除或覆盖任何已有文件。`pie_screenshot` 输出到 `Saved/Screenshots/WindowsEditor/<run>/<name>_slot<N>.png`（未指定 `name` 时为 `AshenRelay_<index>_slot<N>.png`）；未指定 `run` 时每次调用分配唯一目录，显式 `run` 可让多次截图归入同一目录，但同名文件已存在时报错。`pie_record` 输出到 `Saved/Screenshots/Sequence/<name>/<run>/<name>_%04d.png`；未指定 `run` 自动分配唯一目录，显式 `run` 已存在时报错，桥接返回 0 时移除本次新建空目录。`pie_test_demo` 先校验 PIE 未运行、地图为干净 `L_ProvingGround`、无脏包，再分配唯一 run 目录并让本次截图与序列共用；报告新增 `run`、`screenshots_directory`、`sequence.run`、`sequence.requested`，截图、序列路径与帧数一律按本次实际落盘结果引用，不再预删或扫描旧的 `battle_*.png`。仅 Python 工具改动，无需重建桥接插件或游戏模块。
+- 验证：本地隔离目录单测 23 项通过（`Saved/AshenMCP/Reports/d08-01-isolated.json`，本地不入库）；真实双客户端单进程 PIE 实测 `pie_test_demo` 连续两次 passed=true、0 issues（各 6 张截图 + 76 帧，run 目录 `demo_20261220-003605-13bf61` 与 `demo_20261220-003625-b4b3f2`），既有 97 个文件与首轮 82 个文件哈希均未变化；PIE 未运行时目标缺失的 4 个调用被拒且输出树不变；PIE 运行中显式 run 冲突与 `pie_test_demo` 前置条件均被拒，未指定 run 的截图与 3 帧序列各自新建目录成功（`Saved/AshenMCP/Reports/d08-01-real-*.json`，本地不入库）。
+- 未覆盖：错误地图与脏资源前置条件仅由隔离单测覆盖（未在真实编辑器制造脏包或切换地图）；未改动 D08-02 录制回调清理；需要重建桥接插件的限制不变。
+
 ## 2.0.0-beta.21 · 2026-12-19 · D08 演示采集与作品展示
 
 - initialize / tools/list 实测 231 个工具。新增 `pie_screenshot`（可选 `slot`、`name`）、`pie_record`（`slot`、`name` 必填，可选 `interval` 0.05–5 秒默认 0.15、`frames` 1–600 默认 60）与 `pie_test_demo`（干净试炼场一次脚本化 Boss 战采集截图与帧序列）。`pie_screenshot` 对每个 PIE 客户端世界（或 `slot` 指定本地玩家所在客户端）读取客户端视口渲染目标（含 Canvas HUD，不含编辑器 UI），保存到 `Saved/Screenshots/WindowsEditor/`（按 `<name>_slot<N>.png` 或 `AshenRelay_<index>_slot<N>.png`）；`pie_record` 将固定间隔 PNG 序列保存到 `Saved/Screenshots/Sequence/<name>/<name>_%04d.png`；`pie_test_demo` 输出 `demo_*.png` 截图并录 `battle` 序列（工具会先删该目录下旧 `battle_*.png`），结束停 PIE 并核对地图恢复。需要重建 `AshenMCPBridge` 插件（新增编辑器开发接口 `UAshenBridgeLibrary::CaptureViewport` / `CaptureViewportSequence`，在 `UGameViewportClient::OnViewportRendered` 中按 `FViewport` 读取渲染目标，请求状态以 `TSharedPtr` 持有并在回调后通过 `FTSTicker` 延后一帧移除委托）并重启编辑器（`init_unreal.py` 的 PIE 放行名单已加入三者）。运行自动专项不要加 `-AshenBoss`/`-AshenEncounter`。

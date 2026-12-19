@@ -1,8 +1,12 @@
 # AshenRelay（灰烬链接）作品展示与技术复盘
 
-> 版本：v0.1.0 · 双人联机战斗原型（UE 5.8 / C++ / GAS / Dedicated Server 架构）。
+> 版本：v0.2.0 · 双人完整对局版本（UE 5.8 / C++ / GAS / Dedicated Server 架构）。
 > 本文件对应 D08「作品展示」：可复现的运行说明、实际采集的演示画面，以及与实现和测试数据一一对应的技术复盘。
 > 素材均来自本机双客户端单进程 PIE（`/Game/AshenRelay/Maps/L_ProvingGround`，Play As Client × 2，`RunUnderOneProcess=True`，`t.MaxFPS 60`）的真实渲染结果，未使用合成或手工绘制画面。
+
+## D09 正式对局补充
+
+[「余烬同归」结算截图](Demo/07_last_ember.png) 来自 2026-12-20 的双客户端 PIE 边界测试。先让 1 号玩家在死亡时模拟掉线返回，自动重生后注入双方与 Boss 同帧死亡，所以其死亡数为 2。正式三局与此边界测试分开执行，见 [D09 规则和复测范围](D09-00-RULES.md)。
 
 ## 1. 演示素材
 
@@ -36,10 +40,11 @@
 1. UE 5.8 打开 `AshenRelay.uproject`，打开 `/Game/AshenRelay/Maps/L_ProvingGround`（试炼场，WorldSettings 已覆盖 GameMode）。
 2. 编辑器 Play 设置选择 **Play As Client**、**Number of Clients = 2**、勾选 **Run Under One Process**；点击 Play。
 3. 操作：左键普攻（三段连段，0.16 s 内可缓存下一段）、中键锁定、Tab 切换锁定目标、左 Shift 闪避。锁定只影响本地镜头，近战判定使用角色朝向。
-4. Boss 战（两种方式任选）：
+4. **D09 正式局**：双方按 R，3 秒内按 C 可取消，倒计时结束自动生成 Boss。结算后双方按 Y，下一局再按 R。正式流程不要带下列调试开关。第三人只能旁观。双客户端干净地图可运行 `pie_test_rounds`。
+   - 以下为调试遭遇入口（沿用自 v0.1.0，不参与 v0.2.0 正式流程）。调试局不会推进正式胜负与统计。
    - **PIE 控制台（最快，推荐手动测试）**：点 Play 后，在客户端窗口按 `~` 打开控制台，输入 `AshenBoss` 回车。服务端会在该玩家前方生成 Boss；已有存活敌人时会拒绝并提示，击杀后或重新开始 PIE 可再次生成。该命令仅编辑器 PIE 有效，打包版本不生效。
    - **启动参数**：编辑器启动参数加 `-AshenBoss`（进入对局首个玩家生成时自动生成一次；普通遭遇为 `-AshenEncounter`，两者同时指定时优先生成 Boss；自动专项测试时不要加这两个开关，测试会自行生成）。
-5. 死亡后默认 3 秒自动重生。手动重生探针 `AshenRespawn` 默认关闭，仅在隔离的开发服务端/编辑器启动参数显式带 `-AshenAllowManualRespawn` 时可用。
+5. v0.1.0 死亡后默认 3 秒自动重生；v0.2.0 起为 5 秒，默认前两名玩家参战，额外客户端旁观。可用 `pie_lobby` 核对每个世界的阶段、人数与角色归属。手动重生探针 `AshenRespawn` 默认关闭，仅在隔离的开发服务端/编辑器启动参数显式带 `-AshenAllowManualRespawn` 时可用。
 
 ### 2.2 命令行启动编辑器（本轮验证所用）
 
@@ -70,11 +75,13 @@ MCP 队列就绪后（编辑器打开、非 PIE 状态、当前地图为干净 `
 | `pie_test_break` | 协同破防成功/失败/中断三局与 Broken 伤害窗口 |
 | `pie_test_respawn` | GAS 属性/技能消耗冷却/死亡/重生清理与 ASC 重绑 |
 | `pie_test_battle` | 同一 PIE 局连续两轮完整 Boss 战斗，逐阶段核对两客户端 HUD 与三端同步（D07 主验收） |
-| `pie_test_demo` | D08：一次脚本化 Boss 战斗内采集 `demo_*.png` 截图与 `Saved/Screenshots/Sequence/battle/battle_XXXX.png` 帧序列（本文件素材来源） |
+| `pie_test_demo` | D08：先校验干净环境，再在一次脚本化 Boss 战斗内把 6 张截图与帧序列采集到本次独立 run 目录（`Saved/Screenshots/WindowsEditor/<run>/demo_*.png`、`Saved/Screenshots/Sequence/battle/<run>/battle_XXXX.png`；第 1 节表格中的 2026-12-19 素材来自修复前的旧平铺路径）；不清理旧素材，报告引用本次实际路径与实际帧数 |
 | `pie_hud` / `pie_frame_stats` / `pie_snapshot` / `pie_action` | 读取 HUD 快照、帧耗时窗口、三端状态与驱动指定客户端动作 |
-| `pie_screenshot` / `pie_record` | 采集单张/固定长度 PNG 序列：直接读取 PIE 本地客户端视口的渲染目标（含 Canvas HUD，不含编辑器 UI）；`pie_screenshot` 可选 `slot`、`name`，`pie_record` 需 `slot`、`name`，可选 `interval`、`frames` |
+| `pie_screenshot` / `pie_record` | 采集单张/固定长度 PNG 序列：直接读取 PIE 本地客户端视口的渲染目标（含 Canvas HUD，不含编辑器 UI）；`pie_screenshot` 可选 `slot`、`name`、`run`，`pie_record` 需 `slot`、`name`，可选 `interval`、`frames`、`run`。两者先校验目标客户端再写入新目录：未给 `run` 时自动分配唯一 run，显式 `run` 可归组截图但同名文件/已存在的序列目录会报错，始终不删除或覆盖旧文件 |
 
 各测试工具会自动 `play`，结束后 `stop` 并等待地图恢复为 `L_ProvingGround`；测试运行期间不要并行操作同一编辑器/PIE。`pie_test_battle`、`pie_test_break`、`pie_test_demo` 等会自行生成 Boss，不要带 `-AshenBoss`/`-AshenEncounter`。
+
+> D08-01（beta.22）起采集统一写入本次 run 子目录：`run`、截图目录、序列目录与实际帧数以工具返回值或 `pie_test_demo` 报告为准（报告含 `run`、`screenshots_directory`、`screenshots`、`sequence.directory`、`sequence.requested`、`sequence.count`）。旧的 `Saved/Screenshots/WindowsEditor/*.png` 与 `Saved/Screenshots/Sequence/battle/battle_*.png` 平铺素材保持原样，不会被新采集删除或混入。
 
 ### 2.4 独立 Dedicated Server（历史验收方式与当前限制）
 
@@ -84,15 +91,16 @@ MCP 队列就绪后（编辑器打开、非 PIE 状态、当前地图为干净 `
 ### 2.5 重新生成演示素材、GIF 与 MP4
 
 1. 启动 2.2 节编辑器命令（保持 `dirty_packages` 为空、非 PIE）。
-2. 通过 MCP 调用 `pie_test_demo`：
-   - 截图写到 `Saved/Screenshots/WindowsEditor/demo_<tag>_slot<N>.png`（本文件表格中的 6 张，挑选后复制到 `Docs/Demo/` 并重命名）；
-   - 帧序列写到 `Saved/Screenshots/Sequence/battle/battle_0000.png`…（工具会先删该目录下旧 `battle_*.png`）。
-3. GIF 为本机用 Pillow 合成（Pillow 12.2.0 已验证）：
+2. 通过 MCP 调用 `pie_test_demo`（每次调用都会在工具返回结果与报告中给出新的 `run`、`screenshots_directory` 与 `sequence.directory`）：
+   - 截图写到 `Saved/Screenshots/WindowsEditor/<run>/demo_<tag>_slot<N>.png`（本次 6 张，挑选后复制到 `Docs/Demo/` 并重命名）；
+   - 帧序列写到 `Saved/Screenshots/Sequence/battle/<run>/battle_0000.png`…（`sequence.requested` 为请求帧数 180，`sequence.count` 为本次实际落盘帧数，例如战斗结束时 75/76 帧；不会删除或覆盖任何已有 run 或旧平铺素材）。
+3. GIF 为本机用 Pillow 合成（Pillow 12.2.0 已验证），`run` 取报告中的值：
 
 ```python
 from pathlib import Path
 from PIL import Image
-src = sorted(Path("Saved/Screenshots/Sequence/battle").glob("battle_*.png"))
+run = "<pie_test_demo 报告中的 run>"
+src = sorted(Path(f"Saved/Screenshots/Sequence/battle/{run}").glob("battle_*.png"))
 mt = [p.stat().st_mtime for p in src]
 delay = int(round((mt[-1] - mt[0]) / max(1, len(mt) - 1) * 1000))
 ims = [Image.open(p).convert("RGB").quantize(colors=128, method=Image.Quantize.MEDIANCUT) for p in src]
@@ -100,17 +108,17 @@ ims[0].save("Docs/Demo/battle_demo.gif", save_all=True, append_images=ims[1:],
             duration=delay, loop=0, optimize=True, disposal=2)
 ```
 
-4. MP4 用 FFmpeg 合成（2026-12-19 已用 FFmpeg 9.1 实测生成 `Docs/Demo/battle_demo.mp4`；本机可执行文件位于 `C:\Users\11606\AppData\Local\Programs\ffmpeg\bin\ffmpeg.exe`，在 PATH 中时可直接用 `ffmpeg`）：
+4. MP4 用 FFmpeg 合成（2026-12-19 已用 FFmpeg 9.1 实测生成 `Docs/Demo/battle_demo.mp4`；本机可执行文件位于 `C:\Users\11606\AppData\Local\Programs\ffmpeg\bin\ffmpeg.exe`，在 PATH 中时可直接用 `ffmpeg`；将 `<run>` 替换为报告中的 run）：
 
 ```bash
-ffmpeg -y -framerate 8 -start_number 0 -i Saved/Screenshots/Sequence/battle/battle_%04d.png \
+ffmpeg -y -framerate 8 -start_number 0 -i "Saved/Screenshots/Sequence/battle/<run>/battle_%04d.png" \
   -vf "fps=60,format=yuv420p" -c:v libx264 -preset slow -crf 18 -movflags +faststart \
   -an Docs/Demo/battle_demo.mp4
 ```
 
 - 说明：`-framerate 8` 按约 0.125 s/帧解释源序列（本次实测平均间隔约 0.128 s），`fps=60` 用重复帧补齐为 60 fps 常量帧率以兼容常见播放器，`-an` 不包含音轨。
 
-5. 如要复测文档中的自动化命令：在干净编辑器上依次调用 `pie_test_demo`、`pie_test_battle`（可连续两次）、`pie_test_break`、`pie_test_respawn`、`pie_test_pair`、`pie_test_actions`、`pie_test_combo`、`pie_test_enemy`、`pie_test_boss`，最后确认 `dirty_packages` 为空、`status.playing=false` 且 `map` 恢复为 `L_ProvingGround`。
+5. 如要复测文档中的自动化命令：在干净编辑器上依次调用 `pie_test_demo`（可连续两次确认输出各自独立 run 目录且旧素材不变）、`pie_test_battle`（可连续两次）、`pie_test_break`、`pie_test_respawn`、`pie_test_pair`、`pie_test_actions`、`pie_test_combo`、`pie_test_enemy`、`pie_test_boss`，最后确认 `dirty_packages` 为空、`status.playing=false` 且 `map` 恢复为 `L_ProvingGround`。采集输出位置与不覆盖规则同上；把真实素材保留在 `Saved/Screenshots/` 的 run 子目录中即可多次对比。
 
 ## 3. 实现与验收对照
 
@@ -135,6 +143,7 @@ ffmpeg -y -framerate 8 -start_number 0 -i Saved/Screenshots/Sequence/battle/batt
 - 回归全部 passed=true、0 issues：`pie_test_break` 23.9 s、`pie_test_respawn` 29.6 s、`pie_test_pair` 3.9 s、`pie_test_actions` 20.1 s、`pie_test_combo` 12.8 s、`pie_test_enemy` 20.3 s、`pie_test_boss` 27.4 s；`test_dependencies /Game/AshenRelay` 7 项通过（`d08-reg-test_dependencies.json`）、`test_blueprints /Game/AshenRelay/Blueprints` 5 项通过（`d08-reg-test_blueprints.json`）。
 - 收尾：每次测试后 `dirty_packages` 为空、`status.playing=false`、地图恢复 `L_ProvingGround`；`initialize`/`tools/list` 实测 `ashenrelay 2.0.0-beta.21`、231 个工具；编辑日志无 Fatal/Ensure/`LogAshenRelay: Error`（仅保留启动期已知的 13 条 `LogAutomationTest: Condition failed` 与 `GameplayCueNotifyPaths` 回退警告）。
 - 2026-12-19 复跑（FFmpeg 可用后的 MP4 采集）：`pie_test_demo` passed=true、0 issues、约 12.9 s；75 帧（`Saved/Screenshots/Sequence/battle/battle_0000..0074.png`，配置间隔 0.12 s，文件实测平均 ≈0.128 s、总长 ≈9.47 s），6 张关键截图；报告 `Saved/AshenMCP/Reports/d10-demo-mp4.json`。`Docs/Demo/battle_demo.mp4` 即由该 75 帧序列用 FFmpeg 9.1 合成（libx264、640×482、60 fps CFR、9.38 s、无音轨、434,785 字节）。
+- 2026-12-20 D08-01 修复与复测（AshenMCP beta.22，仍 231 工具，仅 Python 工具与文档改动，无 C++/资产/地图改动、无需重建）：隔离目录单测 23 项通过（`Saved/AshenMCP/Reports/d08-01-isolated.json`，本地不入库）；真实编辑器双客户端单进程 PIE 中 `pie_test_demo` 连续两次 `passed=true`、0 issues（每次 6 张截图 + 76 帧，报告 `requested=180`、`count=76`，run `demo_20261220-003605-13bf61` 与 `demo_20261220-003625-b4b3f2`，各 12.8/12.7 s），旧 97 个文件与首轮 82 个文件哈希均未变化；PIE 未运行时目标缺失的 4 个调用被拒且输出目录树不变；PIE 运行中显式 run 冲突与 `pie_test_demo` 前置条件均被拒，不带 `run` 的 `pie_screenshot`（slot 0 自动 `AshenRelay_0000_slot0.png`、slot 1 `demo_manual_slot1.png`）与 3 帧 `pie_record` 各建独立新目录并成功落盘。报告 `Saved/AshenMCP/Reports/d08-01-real-*.json`（本地不入库）。错误地图/脏资源前置条件仅在隔离单测覆盖；本轮未重录或替换 `Docs/Demo/` 媒体。
 - D07 历史弱网（`-PktLag=60`）数据供参考：`pie_test_battle` 45.2 s 通过、客户端 ping 约 148–228 ms、avg 16.7 ms / P95 16.7 ms / 慢帧 0；本轮未重跑弱网。
 
 ## 4. 技术复盘
@@ -151,6 +160,7 @@ ffmpeg -y -framerate 8 -start_number 0 -i Saved/Screenshots/Sequence/battle/batt
 2. **渲染回调内移除委托导致闭包提前释放**：第一版在 `OnViewportRendered` 广播中直接 `Remove` 自己，委托实例析构释放了正在执行的闭包，捕获的 `FString` 路径变成悬垂内存（表现为 `saved=1` 但文件写到乱码路径/不存在）。修复为请求状态放在堆上 `TSharedPtr`，处理完成后通过 `FTSTicker` 延后一帧移除句柄；复测单张与序列 PNG 均正确落盘。
 3. **HUD 布局重叠/裁切（D07 未做像素级验收的遗留）**：首次真实截图暴露两个问题——640×482 窄视口下 Boss 面板（460 宽、居中）与左侧玩家/队友面板重叠；918×280 短视口下左侧性能面板按 `max(270, SizeY-92)` 定位被底部裁切。将 `AshenRelayHUD::DrawHUD` 改为自适应布局：宽视口（`SizeX >= 840`）玩家列在左，Boss 面板与性能面板在右列上下排列；窄视口则依次堆叠在玩家面板下方；Boss 面板高度 116→92、面板透明度 0.55→0.62。只改绘制布局，`GetHudSnapshot()` 字段与逻辑不变；修改后重跑演示采集、`pie_test_battle`×2 与全部回归通过。
 4. **`pie_action boss` 第二轮偶发拒绝（D07 已记录但当时未复现）**：本轮 `pie_test_battle` 再次出现 `PIE action boss refused by BP_AshenRelayCharacter_C_0`。定位为探针 `QueuePieAction` 中 `Other->TeleportTo(StageLocation, ...)` 在目标玩家已站在同一站位（第二轮沿用了第一轮瞬移后的位置）时零位移，`AActor::TeleportTo` 返回 `MoveComponent` 结果 false，被误判为失败。修复为不依赖返回值，改为校验瞬移后的实际位置在目标 5 cm 内；属于 `WITH_EDITOR` 下 PIE 探针代码，不改变任何玩法规则。修复后 `pie_test_battle` 连续两次（共四轮）及所有 Boss 相关回归通过。
+5. **采集脚本误删旧素材（D08-01，beta.22）**：`test_demo` 原来在检查 PIE、地图与脏资源前就删除 `WindowsEditor/demo_*.png`，`record_pie` 在确认目标客户端前清除同名序列目录的旧 `battle_*.png`，导致失败也会丢失已有素材。修复为：先校验环境与目标，再分配本次独立 run 目录（显式 run 冲突或同名文件已存在时报错），截图写 `WindowsEditor/<run>/`、序列写 `Sequence/<name>/<run>/`，不再 unlink 或覆盖；`test_demo` 报告新增 run 与本次路径、按本次目录统计实际帧数。隔离目录单测与真实 PIE 连续两次采集验证见第 3 节。
 
 ### 4.3 性能与弱网观测方法
 

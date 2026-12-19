@@ -3,6 +3,7 @@ from collections import Counter
 from pathlib import Path
 import math
 import time
+import uuid
 
 
 def network_report(worlds):
@@ -585,6 +586,21 @@ def test_actions(editor_call, combo=False, enemy=False, boss=None, break_round=N
                     if distance < 100 or math.dist(server["pos"], p["pos"]) > 15:
                         issues.append(f"{name} slot {slot} {world}: distance={distance:.1f} or position divergence")
 
+        # D02-01: with no Lockable target in range, lock falls back to the living teammate; enemy priority
+        # and multi-target cycling are covered by pie_test_lock (a single probe target is the only enemy here).
+        action("lock")
+        rows = sample("lock_teammate")
+        owner = local(rows, 0)
+        teammate_names = {p["pawn"] for group in rows.values() for p in group if "slot" in p and p["slot"] == 1}
+        if not owner["lock"] or owner["lock"] not in teammate_names:
+            issues.append(f"lock_teammate: expected the living teammate, got {owner['lock']}")
+        if any(p.get("lock") for group in rows.values() for p in group
+               if not (p.get("local") and p.get("slot") == 0)):
+            issues.append("lock_teammate: non-owner lock")
+        action("lock")
+        rows = sample("unlock_teammate")
+        if local(rows, 0)["lock"]:
+            issues.append("unlock_teammate: teammate lock not released")
         action("target")
         baseline = sample("fixture")
         for name in ("lock", "cycle", "unlock"):
@@ -593,16 +609,16 @@ def test_actions(editor_call, combo=False, enemy=False, boss=None, break_round=N
             owner = local(rows, 0)
             if bool(owner["lock"]) != (name != "unlock"):
                 issues.append(f"{name}: wrong lock state")
-            if name == "cycle" and owner["lock"] == local(samples["lock"], 0)["lock"]:
-                issues.append("cycle: unchanged target")
+            if name != "unlock" and owner["lock"] not in {p["target"] for group in rows.values() for p in group if "target" in p}:
+                issues.append(f"{name}: expected the probe target, got {owner['lock']}")
+            if name == "cycle" and owner["lock"] != local(samples["lock"], 0)["lock"]:
+                issues.append("cycle: single Lockable target should not switch to the teammate")
             if any(p.get("lock") for group in rows.values() for p in group
                    if not (p.get("local") and p.get("slot") == 0)):
                 issues.append(f"{name}: non-owner lock")
             if (yaw_delta(owner["control"], local(baseline, 0)["control"]) > 1
                     or yaw_delta(local(rows, 1)["camera"], local(baseline, 1)["camera"]) > 1):
                 issues.append(f"{name}: control or other camera changed")
-        if yaw_delta(local(samples["lock"], 0)["camera"], local(samples["cycle"], 0)["camera"]) < 2:
-            issues.append("camera did not turn on cycle")
         for label, hp in (("fixture", 100), ("first_hit", 80), ("second_hit", 60)):
             if label != "fixture":
                 action("attack")
@@ -624,6 +640,381 @@ def test_actions(editor_call, combo=False, enemy=False, boss=None, break_round=N
         else:
             raise RuntimeError("Failed to restore editor world")
     return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": final["map"]}
+
+
+def test_lock(editor_call):
+    """D02-01: Lockable non-player targets are preferred; living teammates are locked only when no enemy is in range."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    issues, samples = [], {}
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def yaw_delta(a, b):
+        return abs((a - b + 180) % 360 - 180)
+
+    def local(rows, slot):
+        owners = [p for group in rows.values() for p in group if p.get("slot") == slot and p.get("local")]
+        if len(owners) != 1:
+            raise RuntimeError(f"Expected one local player for slot {slot}")
+        return owners[0]
+
+    def sample(label, delay=0.8):
+        time.sleep(delay)
+        rows = samples[label] = action("read")
+        if len(rows) != 3 or any(sorted(p["slot"] for p in group if "slot" in p) != [0, 1] for group in rows.values()):
+            raise RuntimeError(f"{label}: missing worlds or players")
+        return rows
+
+    def target_names(rows):
+        return {p["target"] for group in rows.values() for p in group if "target" in p}
+
+    def teammate_names(rows):
+        return {p["pawn"] for group in rows.values() for p in group if "slot" in p and p["slot"] == 1}
+
+    def non_owner_locked(rows):
+        return any(p.get("lock") for group in rows.values() for p in group
+                   if not (p.get("local") and p.get("slot") == 0))
+
+    def wait_for(label, predicate, timeout=2.5):
+        deadline = time.monotonic() + timeout
+        rows = None
+        while time.monotonic() < deadline:
+            rows = samples[label] = action("read")
+            if len(rows) == 3 and predicate(rows):
+                return rows
+            time.sleep(0.08)
+        issues.append(label + ": expected lock state not observed")
+        return rows
+
+    editor_call("play", "")
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            rows = action("read")
+            if (len(rows) == 3
+                    and all(sorted(p["slot"] for p in group if "slot" in p) == [0, 1] for group in rows.values())
+                    and all(p["hp"] == 100 for group in rows.values() for p in group if "slot" in p)):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Three-world network baseline unavailable")
+            time.sleep(0.25)
+        baseline = sample("baseline", 0.4)
+
+        # 1) No enemy or probe target in range: lock falls back to the living teammate; camera stays local.
+        action("lock")
+        rows = wait_for("teammate_fallback", lambda r: bool(local(r, 0)["lock"]) and not target_names(r)
+                        and not any("enemy" in p for group in r.values() for p in group))
+        owner = local(rows, 0)
+        if owner["lock"] not in teammate_names(rows):
+            issues.append(f"teammate_fallback: expected the living teammate, got {owner['lock']}")
+        if non_owner_locked(rows):
+            issues.append("teammate_fallback: non-owner lock")
+        if (yaw_delta(owner["control"], local(baseline, 0)["control"]) > 1
+                or yaw_delta(local(rows, 1)["camera"], local(baseline, 1)["camera"]) > 1):
+            issues.append("teammate_fallback: control or other camera changed")
+
+        action("lock")
+        rows = wait_for("teammate_release", lambda r: not local(r, 0)["lock"])
+        if local(rows, 0)["lock"]:
+            issues.append("teammate_release: teammate lock not released")
+
+        # 2) Two Lockable targets; target_side is farther from slot 0 than the teammate (~447 cm vs ~470 cm),
+        #    so a distance-only cycle would select the teammate. Enemy priority must cycle only between targets.
+        action("target")
+        action("target_side")
+        rows = wait_for("two_targets", lambda r: len(target_names(r)) == 2, 3.0)
+        names = target_names(rows)
+        if len(names) != 2:
+            issues.append("fixtures: expected two Lockable targets")
+            return {"passed": False, "issues": issues, "samples": samples, "restored_map": initial["map"]}
+        baseline_t = sample("target_baseline", 0.4)
+
+        action("lock")
+        lock_rows = wait_for("lock_target", lambda r: local(r, 0)["lock"] in target_names(r) and target_names(r) == names)
+        owner_lock = local(lock_rows, 0)
+        first_target = owner_lock["lock"]
+        if first_target not in names:
+            issues.append(f"lock_target: expected a Lockable target, got {first_target}")
+        if non_owner_locked(lock_rows):
+            issues.append("lock_target: non-owner lock")
+        if (yaw_delta(owner_lock["control"], local(baseline_t, 0)["control"]) > 1
+                or yaw_delta(local(lock_rows, 1)["camera"], local(baseline_t, 1)["camera"]) > 1):
+            issues.append("lock_target: control or other camera changed")
+
+        action("cycle")
+        cycle_rows = wait_for("cycle_target", lambda r: local(r, 0)["lock"] in target_names(r)
+                              and local(r, 0)["lock"] != first_target)
+        owner_cycle = local(cycle_rows, 0)
+        if owner_cycle["lock"] == first_target or owner_cycle["lock"] not in names:
+            issues.append(f"cycle_target: expected the other Lockable target (teammate must be skipped), got {owner_cycle['lock']}")
+        if owner_cycle["lock"] in teammate_names(cycle_rows):
+            issues.append("cycle_target: locked the teammate while enemies were in range")
+        if yaw_delta(owner_lock["camera"], owner_cycle["camera"]) < 2:
+            issues.append("cycle_target: camera did not turn on cycle")
+        if non_owner_locked(cycle_rows):
+            issues.append("cycle_target: non-owner lock")
+        if (yaw_delta(owner_cycle["control"], local(baseline_t, 0)["control"]) > 1
+                or yaw_delta(local(cycle_rows, 1)["camera"], local(baseline_t, 1)["camera"]) > 1):
+            issues.append("cycle_target: control or other camera changed")
+
+        action("cycle")
+        wrap_rows = wait_for("cycle_wrap", lambda r: local(r, 0)["lock"] == first_target)
+        if local(wrap_rows, 0)["lock"] != first_target:
+            issues.append("cycle_wrap: expected cycle to wrap between the two Lockable targets")
+        if non_owner_locked(wrap_rows):
+            issues.append("cycle_wrap: non-owner lock")
+
+        action("lock")
+        unlock_rows = wait_for("unlock", lambda r: not local(r, 0)["lock"])
+        if local(unlock_rows, 0)["lock"]:
+            issues.append("unlock: lock not released")
+        if non_owner_locked(unlock_rows):
+            issues.append("unlock: non-owner lock")
+        if (yaw_delta(local(unlock_rows, 0)["control"], local(baseline_t, 0)["control"]) > 1
+                or yaw_delta(local(unlock_rows, 1)["camera"], local(baseline_t, 1)["camera"]) > 1):
+            issues.append("unlock: control or other camera changed")
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            final = editor_call("status", "")
+            if not final["playing"] and final["map"] == initial["map"]:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Failed to restore editor world")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": final["map"]}
+
+
+def test_round_edges(editor_call):
+    """D09 boundary fixtures. Separate from the three normal rounds."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+
+    def send(match, action):
+        for slot in (0, 1):
+            editor_call("pie_round", {"slot": slot, "action": action, "match_id": match})
+
+    def fixture(scenario, slot=1):
+        editor_call("pie_round_fixture", {"slot": slot, "scenario": scenario})
+
+    def wait(label, phase, count, predicate=lambda r: True, timeout=6):
+        deadline = time.monotonic() + timeout
+        while True:
+            worlds = editor_call("pie_lobby", {})
+            rows = list(worlds.values())
+            if (len(rows) == 3 and sum(r["server"] for r in rows) == 1
+                    and all(r["phase"] == phase and r["combatants"] == count
+                            and all(r[k] == rows[0][k] for k in ("match_id", "seats", "result", "special"))
+                            and predicate(r) for r in rows)):
+                samples[label] = worlds
+                return rows[0]
+            if time.monotonic() >= deadline:
+                samples[label] = worlds
+                raise RuntimeError(label + ": three-world state mismatch")
+            time.sleep(0.12)
+
+    def hp(label, expected, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            worlds = editor_call("pie_action", {"action": "read", "slot": 1})
+            if len(worlds) == 3 and all([p["hp"] for p in g if p.get("slot") == 1] == [expected]
+                                         for g in worlds.values()):
+                samples[label] = worlds
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(label + ": player health mismatch")
+            time.sleep(0.15)
+
+    editor_call("play", "")
+    try:
+        deadline = time.monotonic() + 30
+        while not network_report(editor_call("pie_snapshot", {}))["passed"]:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Pair baseline unavailable")
+            time.sleep(0.25)
+        start = wait("start", "PREPARING", 2)
+        original = next(p["id"] for p in start["players"] if p["slot"] == 1)
+        send(1, "ready")
+        wait("countdown", "COUNTDOWN", 2)
+        fixture("leave")
+        wait("cancel", "WAITING_FOR_PLAYERS", 1,
+             lambda r: r["seats"][1]["away"] > 0 and not any(s["ready"] for s in r["seats"]))
+        fixture("return")
+        wait("rejoined", "PREPARING", 2, lambda r: any(
+            p["slot"] == 1 and p["id"] == original and p["character"] for p in r["players"]))
+        send(1, "ready")
+        wait("combat", "IN_COMBAT", 2)
+        editor_call("pie_action", {"slot": 1, "action": "defeat_player"})
+        fixture("leave")
+        wait("death_reserved", "IN_COMBAT", 1, lambda r: r["seats"][1]["deaths"] == 1)
+        fixture("return")
+        wait("rejoin_dead", "IN_COMBAT", 2)
+        hp("still_dead", 0, 2)
+        hp("auto_respawn", 100, 7)
+        fixture("tie")
+        last = wait("last_ember", "VICTORY", 2, lambda r: r["special"] and r["result"] == "VICTORY"
+                    and [s["deaths"] for s in r["seats"]] == [1, 2])
+        editor_call("pie_round", {"slot": 1, "action": "ready", "match_id": 1})
+        time.sleep(0.4)
+        wait("latched", "VICTORY", 2, lambda r: r["special"] and r["seats"] == last["seats"])
+        send(1, "rematch")
+        wait("reset", "PREPARING", 2, lambda r: r["match_id"] == 2 and not r["special"])
+        fixture("leave")
+        wait("vacant", "WAITING_FOR_PLAYERS", 1)
+        fixture("replace")
+        wait("replacement", "PREPARING", 2, lambda r: any(
+            p["slot"] == 1 and p["id"] != original and p["character"] for p in r["players"]))
+        send(2, "ready")
+        wait("combat_again", "IN_COMBAT", 2)
+        start_time = time.monotonic()
+        fixture("leave", 0)
+        fixture("replace", 0)
+        wait("spectator", "IN_COMBAT", 1, lambda r: any(
+            p["slot"] == -1 and not p["character"] for p in r["players"]))
+        wait("timeout", "DEFEAT", 1, lambda r: r["result"] == "DEFEAT" and not r["special"]
+             and not r["seats"][0]["away"], timeout=14)
+        samples["timeout_seconds"] = time.monotonic() - start_time
+        if samples["timeout_seconds"] < 9.8:
+            issues.append("Grace ended too early")
+    except Exception as exc:
+        issues.append(str(exc))
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            restored = editor_call("status", "")
+            if not restored["playing"] and restored["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored["map"]}
+
+
+def test_rounds(editor_call):
+    """D09: exercise the official RPCs and owning-client movement/attack inputs only."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+
+    def wait(label, phase, match, check=lambda row: True, timeout=6):
+        deadline = time.monotonic() + timeout
+        while True:
+            worlds = editor_call("pie_lobby", {})
+            rows = list(worlds.values())
+            if (len(rows) == 3 and sum(r["server"] for r in rows) == 1
+                    and all(r["phase"] == phase and r["match_id"] == match and r["combatants"] == 2
+                            and r["capacity"] == 2 and len(r["seats"]) == 2
+                            and sorted(p["slot"] for p in r["players"] if p["character"]) == [0, 1]
+                            and all(r[k] == rows[0][k] for k in ("result", "special", "deadline", "seats"))
+                            and check(r) for r in rows)):
+                samples[label] = worlds
+                return rows[0]
+            if time.monotonic() >= deadline:
+                samples[label] = worlds
+                raise RuntimeError(f"{label}: {phase} did not converge on all three worlds")
+            time.sleep(0.1)
+
+    def send(match, slot, action):
+        editor_call("pie_round", {"match_id": match, "slot": slot, "action": action})
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"slot": slot, "action": name})
+
+    def clean(r):
+        return (r["result"] == "NONE" and not r["special"] and not r["deadline"]
+                and all(not any(s.values()) for s in r["seats"]))
+
+    editor_call("play", "")
+    try:
+        deadline = time.monotonic() + 30
+        while not network_report(editor_call("pie_snapshot", {}))["passed"]:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Pair baseline unavailable")
+            time.sleep(0.25)
+        start = wait("initial", "PREPARING", 1, clean)
+        identities = [(p["id"], p["slot"]) for p in start["players"]]
+        send(1, 0, "ready")
+        send(1, 0, "ready")
+        wait("one_ready", "PREPARING", 1, lambda r: [s["ready"] for s in r["seats"]] == [True, False])
+        send(1, 1, "ready")
+        wait("countdown", "COUNTDOWN", 1, lambda r: r["deadline"] > 0)
+        send(1, 0, "cancel")
+        wait("cancelled", "PREPARING", 1, clean)
+        for match, outcome in enumerate(("VICTORY", "DEFEAT", "VICTORY"), 1):
+            prefix = str(match) + "_"
+            if match > 1:
+                send(match - 1, 0, "ready")
+                time.sleep(0.35)
+            current = wait(prefix + "clean", "PREPARING", match, clean)
+            if [(p["id"], p["slot"]) for p in current["players"]] != identities:
+                raise RuntimeError(prefix + "player identities changed")
+            if any("enemy" in p or p["hp"] != 100 for group in action().values() for p in group):
+                raise RuntimeError(prefix + "stale enemy or player health")
+            send(match, 0, "ready")
+            send(match, 1, "ready")
+            wait(prefix + "countdown", "COUNTDOWN", match, lambda r: r["deadline"] > 0)
+            wait(prefix + "combat", "IN_COMBAT", match, lambda r: r["deadline"] == 0)
+            # Both players move into the attack arc through CharacterMovement.
+            action("approach", 1)
+            time.sleep(0.3)
+            opening = action()
+            if len(opening) != 3 or any(sum("enemy" in p for p in g) != 1 for g in opening.values()):
+                raise RuntimeError(prefix + "expected exactly one replicated Boss")
+            samples[prefix + "boss"] = opening
+            if outcome == "VICTORY":
+                deadline = time.monotonic() + 35
+                while time.monotonic() < deadline:
+                    rows = editor_call("pie_lobby", {})
+                    if any(r["result"] != "NONE" for r in rows.values()):
+                        break
+                    for slot in (0, 1):
+                        action("combo", slot)
+                    time.sleep(1.75)
+            # Round two: both players deliberately stay in range and take the attacks.
+            final = wait(prefix + "result", outcome, match,
+                         lambda r: r["result"] == outcome and not r["special"], timeout=45)
+            if outcome == "VICTORY" and sum(s["damage"] for s in final["seats"]) != 240:
+                raise RuntimeError(prefix + "damage does not match actual HP lost")
+            if outcome == "DEFEAT" and not all(s["deaths"] >= 1 for s in final["seats"]):
+                raise RuntimeError(prefix + "defeat without a wipe")
+            if match < 3:
+                send(match, 0, "rematch")
+                send(match, 0, "rematch")
+                wait(prefix + "one_rematch", outcome, match,
+                     lambda r: [s["rematch"] for s in r["seats"]] == [True, False])
+                send(match, 1, "rematch")
+                wait(prefix + "reset", "PREPARING", match + 1, clean)
+    except Exception as exc:
+        issues.append(str(exc))
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            restored = editor_call("status", "")
+            if not restored["playing"] and restored["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored["map"]}
 
 
 def test_pair(editor_call):
@@ -1046,27 +1437,38 @@ def test_respawn(editor_call):
                                       active_effects=0, cooldown_range=(0, 0.01)))
         previous = rrows
 
-        # --- Phase 3: cooldown persists across death and auto respawn ---
+        # --- Phase 3: a 5 s cooldown ticks while dead and expires by the 5 s auto respawn. ---
         trigger = request("pie_asc_activate")
         rounds["respawn_cooldown_strike"] = {"triggered": trigger}
         issues.extend(_trigger_problems(trigger, "respawn_cooldown_strike", "activated", True))
         for item in trigger:
             if (item.get("cooldown_remaining") or 0) < 4.5 or abs((item.get("stamina") or 0) - 80) > 0.01:
                 issues.append(f"respawn_cooldown_strike: player {item.get('player_id')} cooldown={item.get('cooldown_remaining')} stamina={item.get('stamina')}")
+        death_start = time.monotonic()
         trigger = request("pie_asc_damage", {"amount": 200})
         rounds["respawn_cooldown_death"] = {"triggered": trigger}
         issues.extend(_trigger_problems(trigger, "respawn_cooldown_death", "applied", True))
         server_world = next(iter(rr.get("server_worlds", [])), None)
-        first = _first_server_respawn(editor_call, server_world, previous, time.monotonic() + 9)
+        # Check the cooldown before it can expire naturally. Manual respawn tests below
+        # still require a positive remaining cooldown after replacing a live pawn.
+        time.sleep(2.0)
+        mid, mid_report, _ = wait_state("cooldown_while_dead", 1, scope="server",
+                                        dead=True, health=0, cooldown_range=(0.2, 3.5))
+        rounds["cooldown_while_dead"] = {"rows": mid, "report": mid_report}
+        first = _first_server_respawn(editor_call, server_world, previous, death_start + 9)
         if first is None:
             issues.append("respawn_cooldown: server did not respawn after second death")
             return {"passed": False, "issues": issues, "restored_map": status["map"], "rounds": rounds}
         first_rows, first_report = first
         cooldowns = {pid: entry["cooldown_remaining"] for pid, entry in first_rows.get(server_world, {}).items()}
-        rounds["respawn_cooldown_snapshot"] = {"server_cooldown_remaining": cooldowns}
+        elapsed = time.monotonic() - death_start
+        rounds["respawn_cooldown_snapshot"] = {"server_cooldown_remaining": cooldowns,
+                                                "observed_seconds": elapsed}
+        if elapsed < 4.8:
+            issues.append(f"respawn_cooldown: observed replacement too early at {elapsed:.2f}s")
         for pid, cd in cooldowns.items():
-            if cd is None or not 0.2 < cd < 4.5:
-                issues.append(f"respawn_cooldown: server player {pid} cooldown {cd} not kept in (0.2, 4.5)")
+            if cd is None or not 0 <= cd <= 0.01:
+                issues.append(f"respawn_cooldown: server player {pid} cooldown {cd} not expired")
         result, ok = _wait_respawn(editor_call, previous, time.monotonic() + 10, True)
         if not ok:
             _, rr2, rrows2 = result if result else ({}, {"passed": False, "issues": ["No snapshot"]}, {})
@@ -1218,20 +1620,25 @@ def log_summary(path, query):
     return {"counts":dict(counts), "recent":examples[-15:]}
 
 
-def test_demo(editor_call):
-    """D08: capture clean client viewport screenshots and a PNG sequence during one scripted two-client Boss fight."""
-    root = Path(__file__).resolve().parents[2]
-    shots_dir = root / "Saved" / "Screenshots" / "WindowsEditor"
+def test_demo(editor_call, root=None):
+    """D08: capture clean client viewport screenshots and a PNG sequence during one scripted two-client Boss fight.
+    Validates the environment first and writes every run to fresh directories; existing captures are never cleared."""
+    root = Path(root) if root is not None else Path(__file__).resolve().parents[2]
+    shots_base = root / "Saved" / "Screenshots" / "WindowsEditor"
+    sequence_base = root / "Saved" / "Screenshots" / "Sequence"
     sequence_name = "battle"
-    sequence_dir = root / "Saved" / "Screenshots" / "Sequence" / sequence_name
-    if shots_dir.exists():
-        for old in shots_dir.glob("demo_*.png"):
-            old.unlink()
     initial = editor_call("status", "")
     if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
             or any(editor_call("dirty_packages", {}).values())):
         raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    while True:
+        run = f"demo_{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        run_shots_dir = shots_base / run
+        sequence_dir = sequence_base / sequence_name / run
+        if not run_shots_dir.exists() and not sequence_dir.exists():
+            break
     issues, events, screens, samples = [], [], {}, {}
+    record = None
 
     def action(name="read", slot=0):
         return editor_call("pie_action", {"action": name, "slot": slot})
@@ -1246,16 +1653,23 @@ def test_demo(editor_call):
         return False
 
     def shot(tag, slot=1):
-        result = editor_call("pie_screenshot", {"name": "demo_" + tag,
-                                                **({"slot": slot} if slot is not None else {})})
+        arguments = {"name": "demo_" + tag, "run": run}
+        if slot is not None:
+            arguments["slot"] = slot
+        result = editor_call("pie_screenshot", arguments)
         files = []
         for row in result:
+            expected = run_shots_dir / f"demo_{tag}_slot{row['slot']}.png"
+            if Path(row["file"]).resolve() != expected.resolve() or row.get("slot") != slot:
+                issues.append(f"{tag}: screenshot path outside this run: {row['file']}")
             if wait_file(row["file"]):
                 files.append(row["file"])
             else:
                 issues.append(f"{tag}: screenshot file not written: {row['file']}")
+        if not files:
+            issues.append(f"{tag}: no screenshot captured")
         screens[f"{tag}_slot{slot}"] = {"tag": tag, "slot": slot, "files": files}
-        events.append({"event": "screenshot", "tag": tag, "slot": slot,
+        events.append({"event": "screenshot", "tag": tag, "slot": slot, "run": run,
                        "files": [Path(f).name for f in files]})
         return files
 
@@ -1312,8 +1726,13 @@ def test_demo(editor_call):
             issues.append("baseline HUD not ready")
         shot("baseline", slot=0)
         shot("baseline", slot=1)
-        record = editor_call("pie_record", {"slot": 1, "name": sequence_name, "interval": 0.12, "frames": 180})
-        events.append({"event": "record_start", "frames": record["frames"], "interval": record["interval"]})
+        record = editor_call("pie_record", {"slot": 1, "name": sequence_name, "interval": 0.12, "frames": 180,
+                                            "run": run})
+        if (Path(record["directory"]).resolve() != sequence_dir.resolve()
+                or record.get("run") != run or record.get("prefix") != sequence_name):
+            issues.append(f"record_start: sequence directory outside this run: {record.get('directory')}")
+        events.append({"event": "record_start", "frames": record["frames"], "interval": record["interval"],
+                       "run": run, "directory": record["directory"]})
         action("boss")
         wait_state("opening", lambda b: b["action"] == "Quake" and b["radius"] == 300 and b["seconds"] > 0, timeout=6)
         shot("boss_warning", slot=1)
@@ -1372,8 +1791,10 @@ def test_demo(editor_call):
     frames = sorted(p.name for p in sequence_dir.glob(f"{sequence_name}_*.png")) if sequence_dir.exists() else []
     if not frames:
         issues.append("no sequence frames were written")
-    return {"passed": not issues, "issues": issues, "events": events, "screenshots": screens,
-            "sequence": {"directory": str(sequence_dir), "count": len(frames),
+    return {"passed": not issues, "issues": issues, "events": events, "run": run,
+            "screenshots_directory": str(run_shots_dir), "screenshots": screens,
+            "sequence": {"run": run, "directory": str(sequence_dir),
+                         "requested": record["frames"] if record else None, "count": len(frames),
                          "first": frames[0] if frames else None, "last": frames[-1] if frames else None,
                          "interval": 0.12},
             "samples": samples, "restored_map": final["map"]}

@@ -1,10 +1,19 @@
 # AshenRelay（灰烬链接）
 
-**v0.1.0 · 双人联机战斗原型**
+**v0.2.0 · 双人完整对局版本**
 
 基于 Unreal Engine 5.8 的双人联机动作 RPG 战斗原型，采用 UE Dedicated Server 架构，核心战斗与网络同步由 C++/GAS 在服务端权威裁决。
 
 协作入口：[开发规则](AGENTS.md) · [Demo 方向与验收](Docs/ROADMAP.md) · [当前进度与交接](Docs/STATUS.md) · [作品展示与技术复盘](Docs/DEMO.md)
+
+## D09 正式对局（双人完整对局）
+
+1. 在试炼场使用 Play As Client，两个客户端，单进程。正式局不要加 `-AshenBoss`、`-AshenEncounter` 或手动生成敌人。
+2. 两人分别按 **R** 准备，倒计时 3 秒内可按 **C** 取消。Boss 在 0 号玩家前方出现。第三名玩家旁观。
+3. WASD 移动，左键连段，左 Shift 闪避，中键锁定，Tab 切换。个人死亡 5 秒后重生，全员死亡直接判负，同帧击杀 Boss 与团灭触发「余烬同归」。
+4. 结算查看伤害、破防贡献、触发和死亡数。双方分别按 **Y** 确认再战，下一局再按 **R** 准备。掉线宽限为 10 秒，恢复原参战席需要相同的有效网络身份。没有自动重连界面。
+
+运行 `pie_test_rounds` 可在干净的双客户端 PIE 配置下复测三局。规则与限制见 [D09 说明](Docs/D09-00-RULES.md)。
 
 ## 当前入口
 
@@ -12,7 +21,7 @@
 - GameMode：`/Game/AshenRelay/Blueprints/BP_AshenRelayGameMode`，C++ 父类 `AAshenRelayGameMode`；它组合了自有蓝图 `BP_AshenRelayCharacter`、`BP_AshenRelayPlayerController`、`BP_AshenRelayPlayerState`、`BP_AshenRelayGameState`。C++ 构造函数的原生类默认值保证没有内容资产也能运行。
 - 类职责：GameMode 只在服务端裁决规则与流程；GameState 复制到客户端保存对局共享状态；PlayerState 保存跨重生保留的玩家身份（PlayerId、PlayerSlot）；Character/Pawn 是可重建的化身；PlayerController 负责本地输入与客户端→服务端请求。
 - 能力系统（D01-02）：玩家的 `UAbilitySystemComponent` 与 `UAshenRelayAttributeSet` 挂在 `AAshenRelayPlayerState`，PlayerState 与玩家 Character 都实现 `IAbilitySystemInterface`（Character 转发到 PlayerState 的同一 ASC）；服务端在 `PossessedBy`、客户端在 `OnRep_PlayerState` 初始化 `AbilityActorInfo`，重生时 ASC 与长期技能保留、Avatar 切到新 Pawn。玩家 ASC 使用 Mixed 复制，属性各自 RepNotify。近战敌人 AAshenRelayEnemy 自持 ASC 和属性集，使用 Minimal 复制。
-- 双人联调：编辑器 Play 模式设为 **Play As Client、2 个客户端**。死亡后服务端默认等待 3 秒自动重生。手动命令 `AshenRespawn` 默认关闭，仅在隔离的非 Shipping 测试服务端显式带 `-AshenAllowManualRespawn` 时允许存活玩家使用。此开关允许所有连接玩家主动回满资源，仅供开发探针使用。单进程 PIE 由编辑器进程提供该参数，独立 DS 由服务端提供。下面的客户端探针和 `pie_test_respawn` 手动阶段也需要该开关。
+- 双人联调：编辑器 Play 模式设为 **Play As Client、2 个客户端**。默认最多 2 名参战玩家，第三人旁观。死亡后服务端默认等待 5 秒自动重生（v0.1.0 为 3 秒）。手动命令 `AshenRespawn` 默认关闭，仅在隔离的非 Shipping 测试服务端显式带 `-AshenAllowManualRespawn` 时允许存活玩家使用。此开关允许所有连接玩家主动回满资源，仅供开发探针使用。单进程 PIE 由编辑器进程提供该参数，独立 DS 由服务端提供。下面的客户端探针和 `pie_test_respawn` 手动阶段也需要该开关。
 - 独立 Dedicated Server（D01-03）：本机 Launcher 安装版 UE 5.8 不能构建 `TargetType.Server`（`Source/AshenRelayServer.Target.cs` 已为源码版引擎/打包准备）；日常用 Epic 的未烘焙 DS 模式验证：先起 `UnrealEditor.exe <project> /Game/AshenRelay/Maps/L_ProvingGround -server -port=7777`，再起两个 `UnrealEditor.exe <project> 127.0.0.1:7777 -game -windowed` 客户端。加 `-AshenNetProbe` 可让本地客户端自动走一次 `AshenRespawn` 并输出 `[StateDump]` 验收日志（仅非 Shipping 开发用）。
 
 ## D05 双人试炼
@@ -41,10 +50,10 @@ Boss 进入攻击预警（震地或扇形斩）时，两名不同玩家在同一
 
 可复现运行说明、实际采集的演示截图/动图与按阶段对应的技术复盘见 [Docs/DEMO.md](Docs/DEMO.md)，媒体位于 `Docs/Demo/`（6 张客户端视口截图 + 76 帧 `battle_demo.gif` + 由 75 帧复跑序列合成的 H.264 无声 `battle_demo.mp4`，覆盖开局 HUD、Boss 震地预警、协同破防、半血 Shift 与击杀）。
 
-在双人 PIE 中加入 `pie_screenshot`（单张，可选 `slot`/`name`）或 `pie_record`（固定长度 PNG 序列，`slot`/`name` 必填，可选 `interval`/`frames`），`pie_test_demo` 会一次跑完脚本化 Boss 战斗并自动采集截图与序列；三者直接读取 PIE 客户端视口的渲染目标（含 Canvas HUD，不含编辑器 UI），输出在 `Saved/Screenshots/WindowsEditor/` 与 `Saved/Screenshots/Sequence/<name>/`，需要编辑器开发插件 `AshenMCPBridge`（`CaptureViewport`/`CaptureViewportSequence`）。GIF（Pillow）与 MP4（FFmpeg，libx264、60 fps 补帧、无音轨）合成步骤见 [Docs/DEMO.md](Docs/DEMO.md)。演示采集中的帧耗时数字包含回读/编码开销，性能结论仍取 `pie_test_battle`。
+在双人 PIE 中加入 `pie_screenshot`（单张，可选 `slot`/`name`/`run`）或 `pie_record`（固定长度 PNG 序列，`slot`/`name` 必填，可选 `interval`/`frames`/`run`），`pie_test_demo` 会一次跑完脚本化 Boss 战斗并自动采集截图与序列；三者直接读取 PIE 客户端视口的渲染目标（含 Canvas HUD，不含编辑器 UI），先校验目标再写入本次独立 run 目录：截图在 `Saved/Screenshots/WindowsEditor/<run>/`，序列在 `Saved/Screenshots/Sequence/<name>/<run>/`。工具不删除、不覆盖已有文件（未指定 `run` 时自动分配唯一目录，显式 `run` 冲突时报错）；`pie_test_demo` 报告按本次实际落盘路径与帧数记录。需要编辑器开发插件 `AshenMCPBridge`（`CaptureViewport`/`CaptureViewportSequence`）。GIF（Pillow）与 MP4（FFmpeg，libx264、60 fps 补帧、无音轨）合成步骤见 [Docs/DEMO.md](Docs/DEMO.md)。演示采集中的帧耗时数字包含回读/编码开销，性能结论仍取 `pie_test_battle`。
 
 ## 本地测试
 
-AshenMCP 通过 stdio 为代理提供编辑器命令（见 [Tools/AshenMCP](Tools/AshenMCP/ROADMAP.md)）。在编辑器打开且队列就绪时，`pie_test_pair` 验证双人三端身份/角色，`pie_test_respawn` 验证 client 与 server 两轮重生、ASC 归属/Avatar 重绑/统一接口/授予与委托不重复及属性复制，`pie_test_break` 验证 D06 协同破防的成功、失败、中断与 `Broken` 窗口，`pie_test_battle` 验证 D07 同局两轮完整 Boss 战斗、客户端 HUD 快照、帧耗时与弱网同步记录，`pie_test_demo` 采集 D08 演示截图与帧序列。
+AshenMCP 通过 stdio 为代理提供编辑器命令（见 [Tools/AshenMCP](Tools/AshenMCP/ROADMAP.md)）。在编辑器打开且队列就绪时，`pie_test_pair` 验证双人三端身份/角色，`pie_test_respawn` 验证 client 与 server 两轮重生、ASC 归属/Avatar 重绑/统一接口/授予与委托不重复及属性复制，`pie_test_break` 验证 D06 协同破防的成功、失败、中断与 `Broken` 窗口，`pie_test_battle` 验证 D07 同局两轮完整 Boss 战斗、客户端 HUD 快照、帧耗时与弱网同步记录，`pie_test_demo` 采集 D08 演示截图与帧序列；`pie_test_lock` 验证敌人优先锁定与本地镜头隔离，`pie_lobby` 核对阶段、人数与角色归属，`pie_test_rounds` 与 `pie_test_round_edges` 验证 D09 正式三局及取消、团灭、同帧「余烬同归」、掉线宽限/重连、补位和再战清理。
 
 独立 DS 的本地验收见 [STATUS.md](Docs/STATUS.md) 的 D01-03 交接：`Saved/AshenMCP/ds_probe.py`（本地辅助）启停三进程并解析 `Saved/Logs/DSProbe/` 日志，报告写到 `Saved/AshenMCP/Reports/d01-03-ds.json`。

@@ -7,6 +7,14 @@
 #include "GameFramework/PlayerState.h"
 #include "HAL/PlatformTime.h"
 
+#include "Net/UnrealNetwork.h"
+
+void AAshenRelayGameState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(AAshenRelayGameState, Lobby);
+}
+
 AAshenRelayGameState::AAshenRelayGameState()
 {
 	PrimaryActorTick.bCanEverTick = true;
