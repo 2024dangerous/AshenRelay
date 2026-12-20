@@ -15,6 +15,10 @@ from ashen_reload import ModuleSet
 modules = ModuleSet(lambda message: print("[AshenMCP] " + message, file=sys.stderr, flush=True))
 QUEUE = ROOT / "Saved" / "AshenMCP" / "v1_1"
 TOOLS = {
+    "pie_test_skill": "D12-01..D12-08: requires clean L_ProvingGround and inactive PIE. Starts two-client PIE; with the default login gate the suite registers and signs in one account per client, with -AshenNoLogin it uses the pre-seated lobby. suite=main (default) checks HUD first-skill and second-skill name/cost/ready, casts slot 0 Ember Nova (AoE 30 stamina/5 s; applies a 6 s Ember Mark) and slot 1 Cinder Lance (lane 25 stamina/4 s; Ember Mark resonance deals 60 instead of 40, consumes the mark and triggers Ember Echo: +10 stamina to both living seated players) to damage the Boss and complete the co-op break, verifies replicated cues, Ember Echo stamina, Ember Mark in Boss rows/HUD, cooldown and low-stamina rejections, then an unmarked Cinder Lance for base 40 without Ember Echo; checks the Q skills: slot 0 Ember Mend (self + 520 cm teammate restore 30 stamina, cost 20, 8 s cooldown) and its Ember Ward (4 s -30% incoming damage, verified by a 20 probe dropping to 14 and expiring back to 20, with replicated Ember Ward state and HUD Ward x.xs on both local/teammate panels, clearing on expiry), slot 1 Cinder Flare (520 cm / +-70 degree cone deals 20 to an unmarked target, cost 15, 6 s cooldown), their HUD fields, cooldown/low-stamina rejections and cue counters; finally reapplies Ember Mark and checks Cinder Flare resonance (deals 30, consumes the mark, triggers Ember Echo +10 each, 80/95 stamina and HUD). suite=edges starts a fresh PIE session and covers: E/Q and skill/skill2 casts rejected while Downed/Stunned/Combo tags or dead (no cost, cue or cooldown); manual respawn clearing temporary tags and Ember Ward while keeping E/Q cooldowns (HUD + GAS active effect counts) and rejecting casts still on cooldown; auto respawn after death clearing Ember Ward, keeping the remaining Ember Mend cooldown and rejecting a recast; stamina caps on Ember Mend/Ember Echo heals (95 + 10 stays at 100); ordinary melee enemy trades (Nova 30 + mark, Ember Mend ward reducing its Jab from 10 to 7, marked Lance 60 + Ember Echo, lethal marked Lance with no Ember Echo, unmarked Flare 20 and Lance 40); and key_e/key_q injected through the owning PlayerController input stack driving the real E/Q bindings; finally Boss Broken x resonance stacking (Nova 45, marked Lance 90 while Ember Ward is active and does not weaken outgoing damage). suite=all runs main then edges. Stops and verifies restoration.",
+    "pie_test_ultimate": "D12-09/D11-02: requires clean L_ProvingGround, inactive PIE and -AshenAllowManualRespawn (Boss fixture). Starts two-client PIE (auto register/login under the default gate, or the -AshenNoLogin seats) and verifies 4 granted abilities per seat; Ember Energy 0..100 replication, pie_asc_energy probe setting/clamping (150 -> 100), HUD energy fields, ultimate name/cost/cooldown/ready for both seats, rejections while dead and after auto-respawn clearing Ember Energy to 0; then on the Boss checks basic attack +10, Ember Nova hit +15 (25/100) and rejection of the R ultimate at 25 energy; refills to 100/100, lowers stamina to 40/50 and injects the real R key: Ember Requiem (slot 0) deals 40 (190->150), applies a 6 s Ember Mark, heals +40 stamina and grants 4 s Ember Ward to both seats, spends 100 Ember Energy (0), starts its 12 s cooldown, plays Kind 4 FX (112 ring instances) on both clients only and shows PlayerUltimate Kind 5 40 floaters; then Cinder Cataclysm (slot 1 via ultimate action) deals 90 to the marked Boss (150->60), consumes the mark, triggers Ember Echo (+10 stamina 90/100 and +10 Ember Energy 10/10), spends 100 Ember Energy, starts its 10 s cooldown, plays Kind 5 FX (46 cone instances) and shows Kind 5 90 floaters; finally rejects the R key at 100 Ember Energy while on cooldown. Stops PIE, verifies restoration and clean packages.",
+    "pie_test_feedback": "D11-01: requires clean L_ProvingGround and inactive PIE. Starts two-client PIE (auto register/login under the default gate, or the -AshenNoLogin seats) and checks authoritative hit feedback on both clients: basic attack on a probe target (20, PlayerBasic), Ember Nova skill hit (30, PlayerSkill), pie_asc_damage probe (8, Debug), an ordinary enemy's Jab on a player (10, EnemyMelee), and a Boss Quake on a player (16, BossAttack). Each event appears once on both clients' HUD snapshots (hit_feedback_total increments once, last_amount/last_kind match, active count >= 1), floats expire after about 1.1 s with zero active entries and no further increments, and the editor is restored. Requires -AshenAllowManualRespawn for the enemy fixture.",
+    "pie_test_login": "D10-01: requires clean L_ProvingGround and default login requirement (no -AshenNoLogin). Two clients start unsigned spectators; registers accounts, checks salted store without plaintext, wrong password/duplicate register/active duplicate rejection, ready+combat, seat leave, fresh-identity replace, then same-account login restoring the saved seat/PlayerState inside grace; stops and verifies restoration.",
     "pie_test_demo": "D08: validate the clean environment first, then capture client viewport screenshots (baseline, Boss warning, co-op break, phase 2, victory) and a PNG frame sequence into new per-run directories during one scripted two-client Boss fight; never clears old captures; stops and verifies restoration.",
     "pie_test_round_edges": "Isolated two-client PIE. Simulate seat changes, a death during reconnect, same-frame Last Ember and grace timeout via server fixtures. No socket disconnect.",
     "pie_test_rounds": "Run three consecutive official rounds with two PIE clients via ready, cancel, rematch, normal movement and attacks. No debug spawn, teleport, damage or healing.",
@@ -45,6 +49,8 @@ def schema(name):
     fields = {}
     if name in ("assets", "logs", "actors", "select_actor", "asset_sizes", "log_summary"):
         fields["query"] = {"type": "string", "maxLength": 1024}
+    if name == "pie_test_skill":
+        fields["suite"] = {"type": "string", "enum": ["main", "edges", "all"]}
     return {"name": name, "description": TOOLS[name], "inputSchema": {
         "type": "object", "properties": fields, "additionalProperties": False,
         "required": ["query"] if name == "select_actor" else []}}
@@ -141,6 +147,17 @@ def call(name, args):
         return diagnostics.test_round_edges(editor_call)
     if name == "pie_test_rounds":
         return diagnostics.test_rounds(editor_call)
+    if name == "pie_test_login":
+        return diagnostics.test_login(editor_call)
+    if name == "pie_test_skill":
+        suite = args.get("suite", "main")
+        if suite not in ("main", "edges", "all"):
+            raise ValueError("Invalid suite")
+        return diagnostics.test_skill(editor_call, suite=suite)
+    if name == "pie_test_feedback":
+        return diagnostics.test_feedback(editor_call)
+    if name == "pie_test_ultimate":
+        return diagnostics.test_ultimate(editor_call)
     if name == "pie_test_lock":
         return diagnostics.test_lock(editor_call)
     if name == "pie_test_respawn":
@@ -189,7 +206,7 @@ def handle(message):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in versions else versions[-1],
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.26"}}
+                  "serverInfo": {"name": "ashenrelay", "version": "2.0.0-beta.37"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

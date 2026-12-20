@@ -33,6 +33,7 @@ public:
 
 	static constexpr float DefaultMaxHealth = 100.f;
 	static constexpr float DefaultMaxStamina = 100.f;
+	static constexpr float DefaultMaxEmberEnergy = 100.f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|Attributes", ReplicatedUsing = OnRep_Health)
 	FGameplayAttributeData Health;
@@ -50,6 +51,15 @@ public:
 	FGameplayAttributeData MaxStamina;
 	ASHENRELAY_ATTRIBUTE_ACCESSORS(UAshenRelayAttributeSet, MaxStamina)
 
+	/** D12-09 Ember Energy: 0..MaxEmberEnergy, gained from hits/Echo, spent by the R ultimate; cleared on respawn. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|Attributes", ReplicatedUsing = OnRep_EmberEnergy)
+	FGameplayAttributeData EmberEnergy;
+	ASHENRELAY_ATTRIBUTE_ACCESSORS(UAshenRelayAttributeSet, EmberEnergy)
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|Attributes", ReplicatedUsing = OnRep_MaxEmberEnergy)
+	FGameplayAttributeData MaxEmberEnergy;
+	ASHENRELAY_ATTRIBUTE_ACCESSORS(UAshenRelayAttributeSet, MaxEmberEnergy)
+
 	/** Meta attribute: never replicated; consumed and cleared inside PostGameplayEffectExecute. */
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|Attributes")
 	FGameplayAttributeData IncomingDamage;
@@ -62,6 +72,7 @@ public:
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
 	virtual void PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue) override;
+	virtual void PreAttributeBaseChange(const FGameplayAttribute& Attribute, float& NewValue) const override;
 	virtual void PostAttributeChange(const FGameplayAttribute& Attribute, float OldValue, float NewValue) override;
 	virtual void PostGameplayEffectExecute(const FGameplayEffectModCallbackData& Data) override;
 
@@ -78,4 +89,10 @@ protected:
 
 	UFUNCTION()
 	void OnRep_MaxStamina(const FGameplayAttributeData& OldMaxStamina);
+
+	UFUNCTION()
+	void OnRep_EmberEnergy(const FGameplayAttributeData& OldEmberEnergy);
+
+	UFUNCTION()
+	void OnRep_MaxEmberEnergy(const FGameplayAttributeData& OldMaxEmberEnergy);
 };

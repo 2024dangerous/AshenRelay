@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/GameStateBase.h"
+#include "AshenRelayCombatStatics.h"
 #include "AshenRelayGameState.generated.h"
 
 UENUM(BlueprintType)
@@ -64,7 +65,18 @@ struct FRelayLobbyState
 	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
 	bool bSpecialVictory = false;
 	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
+	bool bLoginRequired = true;
+	UPROPERTY(BlueprintReadOnly, Category="AshenRelay|Flow")
 	TArray<FRelaySeat> Seats;
+};
+
+/** D11-01: one authoritative damage event delivered to clients for the local HUD floating damage number. */
+struct FRelayHitFeedback
+{
+	FVector Location = FVector::ZeroVector;
+	float Amount = 0.f;
+	EAshenRelayHitFeedbackKind Kind = EAshenRelayHitFeedbackKind::PlayerBasic;
+	double ReceivedAt = 0.0;
 };
 
 /**
@@ -109,6 +121,22 @@ public:
 	UFUNCTION(BlueprintPure, Category="AshenRelay|Perf")
 	float GetFrameAvgMs() const;
 
+	/** D11-01: reliable server-to-clients hit feedback for floating damage numbers. */
+	UFUNCTION(NetMulticast, Reliable)
+	void MulticastHitFeedback(FVector_NetQuantize Location, float Amount, EAshenRelayHitFeedbackKind Kind);
+
+	/** D11-01: authority-side entry; queued and sent from Tick so every caller context (ability, enemy, debug probe) broadcasts consistently. */
+	void QueueHitFeedback(const FVector& Location, float Amount, EAshenRelayHitFeedbackKind Kind);
+
+	/** D11-01: client-side hit feedback entries still within the display lifetime (oldest first). */
+	float GetHitFeedbackLifetime() const { return HitFeedbackLifetimeSeconds; }
+	const TArray<FRelayHitFeedback>& GetHitFeedbacks() const { return HitFeedbacks; }
+	int32 GetHitFeedbackTotal() const { return HitFeedbackTotal; }
+	float GetHitFeedbackLastAmount() const { return LastHitFeedbackAmount; }
+	EAshenRelayHitFeedbackKind GetHitFeedbackLastKind() const { return LastHitFeedbackKind; }
+	double GetHitFeedbackLastReceivedAt() const { return LastHitFeedbackReceivedAt; }
+	bool HasHitFeedback() const { return bHasHitFeedback; }
+
 	UFUNCTION(BlueprintPure, Category="AshenRelay|Perf")
 	float GetFrameP95Ms() const;
 
@@ -133,9 +161,29 @@ protected:
 	virtual void BeginPlay() override;
 
 private:
+#if !UE_BUILD_SHIPPING
+	void TickNetworkExercise();
+	bool bNetworkExercise = false;
+	double NextReport = 0;
+	double NextKey = 0;
+	double NextLoginTry = 0;
+	double PhaseStarted = 0;
+	int32 ObservedMatch = 0;
+	ERelayMatchPhase ObservedPhase = ERelayMatchPhase::WaitingForPlayers;
+#endif
 	void EnsureFrameStatsCached() const;
 	void LogFrameStats(const TCHAR* Stage) const;
 	static constexpr int32 FrameWindow = 4096;
+	// D11-01: queued on the server, cached locally on clients (never replicated as properties).
+	static constexpr float HitFeedbackLifetimeSeconds = 1.1f;
+	TArray<FRelayHitFeedback> PendingHitFeedbacks;
+	TArray<FRelayHitFeedback> HitFeedbacks;
+	int32 HitFeedbackTotal = 0;
+	float LastHitFeedbackAmount = 0.f;
+	EAshenRelayHitFeedbackKind LastHitFeedbackKind = EAshenRelayHitFeedbackKind::PlayerBasic;
+	double LastHitFeedbackReceivedAt = -1.0;
+	bool bHasHitFeedback = false;
+	void PruneHitFeedbacks(double Now);
 	TArray<float> FrameSamples;
 	int32 FrameWrite = 0;
 	int32 FrameTotalSamples = 0;

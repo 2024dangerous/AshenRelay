@@ -4,6 +4,36 @@
 #include "GameFramework/HUD.h"
 #include "AshenRelayHUD.generated.h"
 
+class AAshenRelayPlayerController;
+
+/** D10-01 login panel geometry shared by the HUD renderer and the PlayerController mouse hit-testing. */
+struct FAshenRelayLoginRects
+{
+	FBox2D Panel;
+	FBox2D Account;
+	FBox2D Password;
+	FBox2D LoginButton;
+	FBox2D RegisterButton;
+};
+
+namespace AshenRelayLoginLayout
+{
+	inline FAshenRelayLoginRects Compute(float ScreenW, float ScreenH)
+	{
+		const float W = FMath::Clamp(ScreenW - 40.f, 320.f, 500.f);
+		const float H = 236.f;
+		const float X = FMath::Max(0.f, (ScreenW - W) * 0.5f);
+		const float Y = FMath::Max(0.f, (ScreenH - H) * 0.5f);
+		FAshenRelayLoginRects R;
+		R.Panel = FBox2D(FVector2D(X, Y), FVector2D(X + W, Y + H));
+		R.Account = FBox2D(FVector2D(X + 118.f, Y + 64.f), FVector2D(X + W - 24.f, Y + 94.f));
+		R.Password = FBox2D(FVector2D(X + 118.f, Y + 112.f), FVector2D(X + W - 24.f, Y + 142.f));
+		R.LoginButton = FBox2D(FVector2D(X + 24.f, Y + 164.f), FVector2D(X + 150.f, Y + 202.f));
+		R.RegisterButton = FBox2D(FVector2D(X + 162.f, Y + 164.f), FVector2D(X + 300.f, Y + 202.f));
+		return R;
+	}
+}
+
 /**
  *  Client-only snapshot of what the HUD last rendered.
  *
@@ -39,6 +69,70 @@ struct FAshenRelayHudSnapshot
 
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	bool LocalDead = false;
+
+	/** D12-01 local seat active skill panel values. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	FString LocalSkillName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalSkillCost = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalSkillCooldown = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLocalSkillReady = false;
+
+	/** D12-03 local seat second (Q) skill panel values. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	FString LocalSkill2Name;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalSkill2Cost = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalSkill2Cooldown = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLocalSkill2Ready = false;
+
+	/** D12-09 local seat Ember Energy and R ultimate panel values. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalEmberEnergy = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalMaxEmberEnergy = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	FString LocalUltimateName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalUltimateCost = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalUltimateCooldown = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLocalUltimateReady = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float TeammateEmberEnergy = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float TeammateMaxEmberEnergy = 0.f;
+
+	/** D12-07 Ember Ward (Ember Mend damage-reduction shield) for the local seat and the teammate. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool LocalEmberWard = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float LocalEmberWardSeconds = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool TeammateEmberWard = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float TeammateEmberWardSeconds = 0.f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	float TeammateHealth = 0.f;
@@ -88,6 +182,13 @@ struct FAshenRelayHudSnapshot
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	int32 BossBreakInterrupted = 0;
 
+	/** D12-02: Ember Nova's mark on the living Boss (Cinder Lance resonates with it for +50% damage). */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool BossEmberMarked = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float BossEmberMarkSeconds = 0.f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	float FrameAvgMs = 0.f;
 
@@ -105,6 +206,43 @@ struct FAshenRelayHudSnapshot
 
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	float PingMs = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLoginRequired = true;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLocalLoggedIn = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	FString LocalAccount;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLoginUiActive = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool bLoginPending = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	FString LoginStatus;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	int32 LoginCode = 0;
+
+	/** D11-01: floating hit-feedback numbers received from the authoritative GameState multicast. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	int32 HitFeedbackCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	int32 HitFeedbackTotal = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float HitFeedbackLastAmount = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	int32 HitFeedbackLastKind = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float HitFeedbackLastAge = -1.f;
 };
 
 /**
@@ -138,6 +276,8 @@ private:
 	void DrawPanel(float X, float Y, float W, float H, const FLinearColor& Color) const;
 	void DrawBar(float X, float Y, float W, float H, float Fraction, const FLinearColor& Color) const;
 	void DrawLabel(float X, float Y, const FString& Text, const FLinearColor& Color, float Scale = 1.f) const;
+	void DrawLoginPanel(float SizeX, float SizeY, const AAshenRelayPlayerController* PC) const;
+	void DrawHitFeedbacks() const;
 
 	FAshenRelayHudSnapshot Snapshot;
 	int32 DrawCount = 0;

@@ -14,12 +14,222 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/GameStateBase.h"
+#include "Dom/JsonObject.h"
+#include "HAL/PlatformTime.h"
+#include "Policies/PrettyJsonPrintPolicy.h"
+#include "HAL/FileManager.h"
 #include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
+#include "Misc/SecureHash.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "TimerManager.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
+
+namespace
+{
+	FString RelayBytesToHex(const uint8* Data, int32 Count)
+	{
+		FString Out;
+		Out.Reserve(Count * 2);
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			Out += FString::Printf(TEXT("%02x"), Data[Index]);
+		}
+		return Out;
+	}
+
+	bool IsAsciiAlnum(const FString& Value)
+	{
+		for (const TCHAR Char : Value)
+		{
+			if (!((Char >= 'A' && Char <= 'Z') || (Char >= 'a' && Char <= 'z') || (Char >= '0' && Char <= '9')))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+}
+
+bool FAshenRelayAccountStore::ValidateInput(const FString& Name, const FString& Password)
+{
+	return Name.Len() >= 3 && Name.Len() <= 20 && Password.Len() >= 4 && Password.Len() <= 32
+		&& IsAsciiAlnum(Name) && IsAsciiAlnum(Password);
+}
+
+FString FAshenRelayAccountStore::NormalizeName(const FString& Name)
+{
+	return Name.TrimStartAndEnd().ToLower();
+}
+
+FString FAshenRelayAccountStore::HashPassword(const FString& Password, const FString& Salt)
+{
+	FString Input = Salt + TEXT(":") + Password;
+	FTCHARToUTF8 Utf8(*Input);
+	uint8 Digest[20];
+	FSHA1::HashBuffer(Utf8.Get(), Utf8.Length(), Digest);
+	for (int32 Round = 0; Round < 4096; ++Round)
+	{
+		Input = Salt + TEXT(":") + Password + TEXT(":") + RelayBytesToHex(Digest, 20);
+		FTCHARToUTF8 RoundUtf8(*Input);
+		FSHA1::HashBuffer(RoundUtf8.Get(), RoundUtf8.Length(), Digest);
+	}
+	return RelayBytesToHex(Digest, 20);
+}
+
+const FAshenRelayAccount* FAshenRelayAccountStore::FindByName(const FString& Name) const
+{
+	const FString Key = NormalizeName(Name);
+	for (const FAshenRelayAccount& Account : Accounts)
+	{
+		if (NormalizeName(Account.Name) == Key)
+		{
+			return &Account;
+		}
+	}
+	return nullptr;
+}
+
+bool FAshenRelayAccountStore::Load(const FString& InFilePath)
+{
+	FilePath = InFilePath;
+	Accounts.Reset();
+	if (FilePath.IsEmpty() || !IFileManager::Get().FileExists(*FilePath))
+	{
+		return true;
+	}
+	FString Json;
+	if (!FFileHelper::LoadFileToString(Json, *FilePath))
+	{
+		UE_LOG(LogAshenRelay, Warning, TEXT("[Login][Store] Unable to read %s"), *FilePath);
+		return false;
+	}
+	TSharedPtr<FJsonObject> Root;
+	const TSharedRef<TJsonReader<TCHAR>> Reader = TJsonReaderFactory<TCHAR>::Create(Json);
+	if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
+	{
+		UE_LOG(LogAshenRelay, Warning, TEXT("[Login][Store] Ignoring corrupt account file %s"), *FilePath);
+		return false;
+	}
+	const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
+	if (Root->TryGetArrayField(TEXT("accounts"), List) && List)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *List)
+		{
+			const TSharedPtr<FJsonObject>* Object = nullptr;
+			if (!Value.IsValid() || !Value->TryGetObject(Object) || !Object || !Object->IsValid())
+			{
+				continue;
+			}
+			FAshenRelayAccount Account;
+			(*Object)->TryGetStringField(TEXT("id"), Account.Id);
+			(*Object)->TryGetStringField(TEXT("name"), Account.Name);
+			(*Object)->TryGetStringField(TEXT("salt"), Account.Salt);
+			(*Object)->TryGetStringField(TEXT("hash"), Account.PasswordHash);
+			(*Object)->TryGetStringField(TEXT("created"), Account.CreatedAt);
+			if (!Account.Id.IsEmpty() && !Account.Name.IsEmpty() && !Account.Salt.IsEmpty() && !Account.PasswordHash.IsEmpty()
+				&& FindByName(Account.Name) == nullptr)
+			{
+				Accounts.Add(MoveTemp(Account));
+			}
+		}
+	}
+	return true;
+}
+
+bool FAshenRelayAccountStore::Save() const
+{
+	if (FilePath.IsEmpty())
+	{
+		return false;
+	}
+	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetNumberField(TEXT("version"), 1);
+	TArray<TSharedPtr<FJsonValue>> List;
+	for (const FAshenRelayAccount& Account : Accounts)
+	{
+		TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
+		Object->SetStringField(TEXT("id"), Account.Id);
+		Object->SetStringField(TEXT("name"), Account.Name);
+		Object->SetStringField(TEXT("salt"), Account.Salt);
+		Object->SetStringField(TEXT("hash"), Account.PasswordHash);
+		Object->SetStringField(TEXT("created"), Account.CreatedAt);
+		List.Add(MakeShared<FJsonValueObject>(Object));
+	}
+	Root->SetArrayField(TEXT("accounts"), List);
+	FString Json;
+	const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
+		TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Json);
+	if (!FJsonSerializer::Serialize(Root, Writer))
+	{
+		return false;
+	}
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true);
+	const FString Temp = FilePath + TEXT(".tmp");
+	if (!FFileHelper::SaveStringToFile(Json, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		return false;
+	}
+	return IFileManager::Get().Move(*FilePath, *Temp, true, true);
+}
+
+bool FAshenRelayAccountStore::Register(const FString& Name, const FString& Password, FAshenRelayAccount& OutAccount, ERelayLoginCode& OutFailure)
+{
+	OutFailure = ERelayLoginCode::BadInput;
+	const FString Trimmed = Name.TrimStartAndEnd();
+	if (!ValidateInput(Trimmed, Password))
+	{
+		return false;
+	}
+	if (FindByName(Trimmed) != nullptr)
+	{
+		OutFailure = ERelayLoginCode::AccountExists;
+		return false;
+	}
+	FAshenRelayAccount Account;
+	Account.Id = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
+	Account.Name = Trimmed;
+	Account.Salt = FGuid::NewGuid().ToString(EGuidFormats::Digits)
+		+ FString::Printf(TEXT("%08x%08x"), uint32(FPlatformTime::Cycles64() >> 32), uint32(FPlatformTime::Cycles64()));
+	Account.PasswordHash = HashPassword(Password, Account.Salt);
+	Account.CreatedAt = FDateTime::UtcNow().ToIso8601();
+	Accounts.Add(Account);
+	if (!Save())
+	{
+		Accounts.Pop();
+		OutFailure = ERelayLoginCode::Unavailable;
+		UE_LOG(LogAshenRelay, Warning, TEXT("[Login][Store] Unable to persist %s"), *FilePath);
+		return false;
+	}
+	OutAccount = Account;
+	OutFailure = ERelayLoginCode::None;
+	return true;
+}
+
+bool FAshenRelayAccountStore::Authenticate(const FString& Name, const FString& Password, FAshenRelayAccount& OutAccount, ERelayLoginCode& OutFailure) const
+{
+	const FString Trimmed = Name.TrimStartAndEnd();
+	if (!ValidateInput(Trimmed, Password))
+	{
+		OutFailure = ERelayLoginCode::BadInput;
+		return false;
+	}
+	const FAshenRelayAccount* Found = FindByName(Trimmed);
+	if (!Found || HashPassword(Password, Found->Salt) != Found->PasswordHash)
+	{
+		OutFailure = ERelayLoginCode::BadCredentials;
+		return false;
+	}
+	OutAccount = *Found;
+	OutFailure = ERelayLoginCode::None;
+	return true;
+}
 
 AAshenRelayGameMode::AAshenRelayGameMode()
 {
@@ -69,9 +279,13 @@ void AAshenRelayGameMode::Admit(APlayerController* NewPlayer)
 			{
 				ScheduleRespawn(NewPlayer, FMath::Max(0.1, Saved.RespawnAt - GetWorld()->GetTimeSeconds()));
 			}
+			if (!Old->GetAccountId().IsEmpty())
+			{
+				ActiveSessions.Add(Old->GetAccountId(), NewPlayer);
+			}
 			Old->ForceNetUpdate();
 		}
-		else if (!Locked && !MustSpectate(NewPlayer))
+		else if (!Locked && !MustSpectate(NewPlayer) && !IsLoginRequired())
 		{
 			Slot = FindFreePlayerSlot(RelayPlayerState);
 			if (Slot != INDEX_NONE && Reservations.Contains(Slot)) ReleaseReservation(Slot);
@@ -87,6 +301,207 @@ void AAshenRelayGameMode::Admit(APlayerController* NewPlayer)
 		}
 		RefreshLobby();
 	}
+}
+
+void AAshenRelayGameMode::EnsureAccounts()
+{
+	if (AccountStore.IsValid())
+	{
+		return;
+	}
+	FString Path = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("AshenRelay/Accounts.json"));
+#if !UE_BUILD_SHIPPING
+	FParse::Value(FCommandLine::Get(), TEXT("AshenAccountFile="), Path);
+#endif
+	AccountStore = MakeShared<FAshenRelayAccountStore>();
+	AccountStore->Load(Path);
+	UE_LOG(LogAshenRelay, Log, TEXT("[Login][Store] World=%s File=%s Accounts=%d Required=%d"),
+		*GetPathNameSafe(GetWorld()), *Path, AccountStore->Num(), IsLoginRequired() ? 1 : 0);
+}
+
+void AAshenRelayGameMode::ReturnLogin(APlayerController* PC, ERelayLoginCode Code, const FString& Message, const FString& AccountName)
+{
+	const auto* PS = PC ? PC->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+	UE_LOG(LogAshenRelay, Log, TEXT("[Login][Result] World=%s Controller=%s Result=%s Account=%s PlayerId=%d PlayerSlot=%d Pawn=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(PC), LoginCodeName(Code),
+		*AccountName, PS ? PS->GetPlayerId() : INDEX_NONE, PS ? PS->GetPlayerSlot() : INDEX_NONE, *GetNameSafe(PC ? PC->GetPawn() : nullptr));
+	if (PC)
+	{
+		if (AAshenRelayPlayerController* RelayPC = Cast<AAshenRelayPlayerController>(PC))
+	{
+		RelayPC->ClientLoginResult(uint8(Code), Message, AccountName);
+	}
+	}
+}
+
+void AAshenRelayGameMode::ActivateSeat(APlayerController* PC, AAshenRelayPlayerState* PS, int32 Slot)
+{
+	if (!PC || !PS)
+	{
+		return;
+	}
+	// A fresh connection starts as a spectator (PlayerState bOnlySpectator + Spectating state). Clear both
+	// before spawning the pawn so HandleStartingNewPlayer/RestartPlayer and the owning client accept it.
+	PS->SetIsOnlyASpectator(false);
+	PS->SetIsSpectator(false);
+	if (PC->IsInState(NAME_Spectating))
+	{
+		PC->ChangeState(NAME_Playing);
+	}
+	PC->ClientGotoState(NAME_Playing);
+	if (!PC->GetPawn())
+	{
+		RestartPlayer(PC);
+	}
+	if (auto* GS = GetGameState<AAshenRelayGameState>())
+	{
+		if (GS->Lobby.Seats.IsValidIndex(Slot))
+		{
+			GS->Lobby.Seats[Slot].AwayUntil = 0;
+		}
+		GS->ForceNetUpdate();
+	}
+	PS->ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("[Login][Seat] World=%s Controller=%s PlayerId=%d PlayerSlot=%d Pawn=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(PC), PS->GetPlayerId(), Slot, *GetNameSafe(PC->GetPawn()));
+}
+
+void AAshenRelayGameMode::CompleteLogin(APlayerController* PC, const FAshenRelayAccount& Account, ERelayLoginCode Code)
+{
+	auto* GS = GetGameState<AAshenRelayGameState>();
+	auto* PS = PC ? PC->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+	if (!GS || !PS || PS->GetOwner() != PC)
+	{
+		ReturnLogin(PC, ERelayLoginCode::Unavailable, TEXT("Account service unavailable"), TEXT(""));
+		return;
+	}
+	const double Now = GetWorld()->GetTimeSeconds();
+
+	// Same account returning inside the grace window (e.g. after a client process restart): restore the saved
+	// seat, PlayerState, ASC and identity instead of creating a new player.
+	int32 ReservedSlot = INDEX_NONE;
+	for (const auto& Item : Reservations)
+	{
+		const auto* Old = Item.Value.State.Get();
+		if (Old && Item.Value.Expiry > Now && !Old->GetAccountId().IsEmpty() && Old->GetAccountId() == Account.Id)
+		{
+			ReservedSlot = Item.Key;
+			break;
+		}
+	}
+	if (ReservedSlot != INDEX_NONE)
+	{
+		const FReservation Saved = Reservations.FindAndRemoveChecked(ReservedSlot);
+		if (AAshenRelayPlayerState* Old = Saved.State.Get())
+		{
+			Old->SetAccountForServer(Account.Id, Account.Name);
+			Old->SetOwner(PC);
+			PC->SetPlayerState(Old);
+			PS->Destroy();
+			PS = Old;
+			if (PS->IsDead() && GS->Lobby.Result == ERelayResult::None)
+			{
+				ScheduleRespawn(PC, FMath::Max(0.1, Saved.RespawnAt - Now));
+			}
+			ActivateSeat(PC, PS, ReservedSlot);
+			RefreshLobby();
+			const FString Message = Code == ERelayLoginCode::Registered ? TEXT("Account created, signed in") : TEXT("Signed in, seat restored");
+			UE_LOG(LogAshenRelay, Log, TEXT("[Login][Done] World=%s Controller=%s Account=%s PlayerId=%d PlayerSlot=%d Pawn=%s Restored=1"),
+				*GetPathNameSafe(GetWorld()), *GetNameSafe(PC), *Account.Name, PS->GetPlayerId(), ReservedSlot, *GetNameSafe(PC->GetPawn()));
+			ReturnLogin(PC, Code, Message, Account.Name);
+			return;
+		}
+	}
+
+	PS->SetAccountForServer(Account.Id, Account.Name);
+	const bool Locked = GS->Lobby.Phase == ERelayMatchPhase::InCombat || GS->Lobby.Phase == ERelayMatchPhase::Countdown;
+	int32 Slot = INDEX_NONE;
+	if (!Locked)
+	{
+		Slot = FindFreePlayerSlot(PS);
+		if (Slot != INDEX_NONE)
+		{
+			if (Reservations.Contains(Slot))
+			{
+				ReleaseReservation(Slot);
+			}
+			PS->SetPlayerSlot(Slot);
+			ActivateSeat(PC, PS, Slot);
+		}
+	}
+	RefreshLobby();
+	const FString Message = Code == ERelayLoginCode::Registered
+		? TEXT("Account created, signed in")
+		: Slot == INDEX_NONE ? TEXT("Signed in, spectating until next round") : TEXT("Signed in");
+	UE_LOG(LogAshenRelay, Log, TEXT("[Login][Done] World=%s Controller=%s Account=%s PlayerId=%d PlayerSlot=%d Pawn=%s Restored=0"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(PC), *Account.Name, PS->GetPlayerId(), PS->GetPlayerSlot(), *GetNameSafe(PC->GetPawn()));
+	ReturnLogin(PC, Code, Message, Account.Name);
+}
+
+void AAshenRelayGameMode::RequestLogin(APlayerController* Sender, const FString& RawAccount, const FString& Password, bool bRegister)
+{
+	EnsureAccounts();
+	auto* PS = Sender ? Sender->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+	if (!Sender || !PS || PS->GetOwner() != Sender || !AccountStore.IsValid())
+	{
+		ReturnLogin(Sender, ERelayLoginCode::Unavailable, TEXT("Account service unavailable"), TEXT(""));
+		return;
+	}
+	const FString AccountName = RawAccount.TrimStartAndEnd();
+	if (!FAshenRelayAccountStore::ValidateInput(AccountName, Password))
+	{
+		ReturnLogin(Sender, ERelayLoginCode::BadInput, TEXT("Account: 3-20 letters/digits. Password: 4-32 letters/digits."), TEXT(""));
+		return;
+	}
+	if (PS->IsLoggedIn())
+	{
+		const bool bSame = PS->GetAccountName().Equals(AccountName, ESearchCase::IgnoreCase);
+		ReturnLogin(Sender, bSame ? ERelayLoginCode::Success : ERelayLoginCode::AlreadyLoggedIn,
+			bSame ? TEXT("Already signed in") : TEXT("This connection is already signed in"),
+			bSame ? PS->GetAccountName() : TEXT(""));
+		return;
+	}
+
+	FAshenRelayAccount Account;
+	ERelayLoginCode Code = ERelayLoginCode::None;
+	if (bRegister)
+	{
+		if (!AccountStore->Register(AccountName, Password, Account, Code))
+		{
+			const FString Message = Code == ERelayLoginCode::AccountExists ? TEXT("Account already exists, sign in instead")
+				: Code == ERelayLoginCode::BadInput ? TEXT("Account: 3-20 letters/digits. Password: 4-32 letters/digits.")
+				: TEXT("Account service unavailable");
+			ReturnLogin(Sender, Code, Message, TEXT(""));
+			return;
+		}
+		Code = ERelayLoginCode::Registered;
+	}
+	else
+	{
+		if (!AccountStore->Authenticate(AccountName, Password, Account, Code))
+		{
+			const FString Message = Code == ERelayLoginCode::BadInput ? TEXT("Account: 3-20 letters/digits. Password: 4-32 letters/digits.")
+				: TEXT("Invalid account or password");
+			ReturnLogin(Sender, Code, Message, TEXT(""));
+			return;
+		}
+		Code = ERelayLoginCode::Success;
+	}
+
+	// One live connection per account; a reservation (disconnected inside grace) is not an active session.
+	if (const TWeakObjectPtr<APlayerController>* Existing = ActiveSessions.Find(Account.Id))
+	{
+		if (APlayerController* Other = Existing->Get())
+		{
+			if (Other != Sender && IsValid(Other) && Other->PlayerState && Other->PlayerState->GetOwner() == Other)
+			{
+				ReturnLogin(Sender, ERelayLoginCode::AlreadyLoggedIn, TEXT("Account already signed in on another connection"), TEXT(""));
+				return;
+			}
+		}
+	}
+	ActiveSessions.Add(Account.Id, Sender);
+	CompleteLogin(Sender, Account, Code);
 }
 
 void AAshenRelayGameMode::PostLogin(APlayerController* NewPlayer)
@@ -145,7 +560,17 @@ void AAshenRelayGameMode::Logout(AController* Exiting)
 	const APlayerState* PlayerState = Exiting ? Exiting->GetPlayerState<APlayerState>() : nullptr;
 	const AAshenRelayPlayerState* RelayPlayerState = Exiting ? Exiting->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
 
-	if (APlayerController* ExitingPC = Cast<APlayerController>(Exiting)) Reserve(ExitingPC);
+	if (APlayerController* ExitingPC = Cast<APlayerController>(Exiting))
+	{
+		Reserve(ExitingPC);
+		for (auto It = ActiveSessions.CreateIterator(); It; ++It)
+		{
+			if (!It.Value().IsValid() || It.Value().Get() == ExitingPC)
+			{
+				It.RemoveCurrent();
+			}
+		}
+	}
 
 	// The departing PlayerState can still be in PlayerArray during Logout.
 	RefreshLobby(PlayerState);
@@ -358,6 +783,16 @@ void AAshenRelayGameMode::HandleScheduledRespawn(TWeakObjectPtr<APlayerControlle
 void AAshenRelayGameMode::BeginPlay()
 {
 	Super::BeginPlay();
+#if !UE_BUILD_SHIPPING
+	// Legacy local automation probes and -AshenNoLogin keep the pre-login seat assignment for older suites.
+	if (FParse::Param(FCommandLine::Get(), TEXT("AshenNoLogin"))
+		|| FParse::Param(FCommandLine::Get(), TEXT("AshenD03Probe"))
+		|| FParse::Param(FCommandLine::Get(), TEXT("AshenNetProbe")))
+	{
+		bRequireLogin = false;
+	}
+#endif
+	EnsureAccounts();
 	FWorldDelegates::OnWorldPostActorTick.AddUObject(this, &AAshenRelayGameMode::EvaluateRound);
 	RefreshLobby();
 
@@ -406,6 +841,7 @@ void AAshenRelayGameMode::RefreshLobby(const APlayerState* Leaving)
 
 	FRelayLobbyState& Lobby = State->Lobby;
 	Lobby.Capacity = FMath::Max(1, MaxCombatants);
+	Lobby.bLoginRequired = IsLoginRequired();
 	Lobby.Seats.SetNum(Lobby.Capacity);
 	Lobby.Combatants = 0;
 	for (const APlayerState* Entry : State->PlayerArray)
@@ -461,6 +897,7 @@ void AAshenRelayGameMode::RequestRound(APlayerController* Sender, int32 MatchId,
 	auto* GS = GetGameState<AAshenRelayGameState>();
 	auto* PS = Sender ? Sender->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
 	if (!GS || !PS || PS->GetOwner() != Sender || PS->IsOnlyASpectator()) return;
+	if (IsLoginRequired() && !PS->IsLoggedIn()) return;
 	auto& L = GS->Lobby;
 	const int32 Slot = PS->GetPlayerSlot();
 	if (MatchId != L.MatchId || !L.Seats.IsValidIndex(Slot) || Reservations.Contains(Slot)) return;
@@ -564,7 +1001,7 @@ bool AAshenRelayGameMode::ProbeRound(FName Scenario, int32 Slot)
 		}
 		if (Scenario == TEXT("tie") && RoundBoss.IsValid())
 		{
-			if (!UAshenRelayCombatStatics::ApplyDamage(PS->GetAbilitySystemComponent(), RoundBoss->GetAbilitySystemComponent(), 10000.f)) return false;
+			if (!UAshenRelayCombatStatics::ApplyDamage(PS->GetAbilitySystemComponent(), RoundBoss->GetAbilitySystemComponent(), 10000.f, EAshenRelayHitFeedbackKind::Debug)) return false;
 			for (APlayerState* Entry : GameState->PlayerArray)
 			{
 				auto* Player = Cast<AAshenRelayPlayerState>(Entry);

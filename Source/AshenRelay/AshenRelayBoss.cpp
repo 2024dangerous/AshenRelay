@@ -267,7 +267,7 @@ bool AAshenRelayBoss::ResolveSpecial()
 		if (Delta.SizeSquared2D() > Radius * Radius || FMath::Abs(Delta.Z) > 130.f || !CanSee(*It)) continue;
 		if (Cone && FVector::DotProduct(GetActorForwardVector(), Delta.GetSafeNormal2D())
 			< FMath::Cos(FMath::DegreesToRadians(HalfArc))) continue;
-		if (UAshenRelayCombatStatics::ApplyDamage(ASC, It->GetAbilitySystemComponent(), Damage)) ++LandedHits;
+		if (UAshenRelayCombatStatics::ApplyDamage(ASC, It->GetAbilitySystemComponent(), Damage, EAshenRelayHitFeedbackKind::BossAttack)) ++LandedHits;
 	}
 	ForceNetUpdate();
 	return true;

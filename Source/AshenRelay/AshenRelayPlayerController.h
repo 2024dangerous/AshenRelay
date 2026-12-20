@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenRelayAccountStore.h"
 #include "GameFramework/PlayerController.h"
 #include "AshenRelayPlayerController.generated.h"
 
@@ -74,14 +75,60 @@ public:
 	UFUNCTION(BlueprintCallable, Category="AshenRelay|Flow")
 	void RequestRoundAction(int32 MatchId, uint8 Action);
 
+	// --- D10-01 login (local UI state + server-authoritative account RPCs) ---
+	/** Submits account/password from the login panel; bRegister creates the account and signs in. */
+	UFUNCTION(BlueprintCallable, Category="AshenRelay|Login")
+	void SubmitLogin(const FString& Account, const FString& Password, bool bRegister);
+
+	/** True on a local non-dedicated controller while login is required and this player is not signed in. */
+	bool IsLoginUiActive() const;
+	bool IsLoginPending() const { return bLoginPending; }
+	ERelayLoginCode GetLastLoginCode() const { return LastLoginCode; }
+	const FString& GetLoginStatusText() const { return LoginStatusText; }
+	int32 GetLoginFocus() const { return LoginFocus; }
+	const FString& GetLoginAccountInput() const { return LoginAccountInput; }
+	int32 GetLoginPasswordLength() const { return LoginPasswordInput.Len(); }
+
+	/** Server -> owning client login result; GameMode::RequestLogin is the only caller. */
+	UFUNCTION(Client, Reliable)
+	void ClientLoginResult(uint8 Code, const FString& Message, const FString& AccountName);
+
+#if WITH_EDITOR
+	/** PIE-only: feed account/password through InputKey like a real keyboard (letters, Tab, Shift, Enter). */
+	UFUNCTION(BlueprintCallable, Category="AshenRelay|Login")
+	void TypeLoginKeysForTest(const FString& Account, const FString& Password, bool bRegister);
+#endif
+
+protected:
+	/** D10-01: while the login panel is active, consume keys/mouse for the form instead of gameplay input. */
+	virtual bool InputKey(const FInputKeyEventArgs& Params) override;
+
 private:
 	void SendRoundInput(uint8 Action);
-	void ReadyInput() { SendRoundInput(1); }
+	void ReadyInput();
 	void CancelInput() { SendRoundInput(0); }
 	void RematchInput() { SendRoundInput(2); }
 
 	UFUNCTION(Server, Reliable)
 	void ServerRoundAction(int32 MatchId, uint8 Action);
+
+	UFUNCTION(Server, Reliable)
+	void ServerLogin(const FString& Account, const FString& Password, bool bRegister);
+	void SendLoginRequest();
+	void SyncLoginInputMode();
+	void HandleLoginKey(const FInputKeyEventArgs& Params);
+	FString LoginAccountInput;
+	FString LoginPasswordInput;
+	FString LoginPendingAccount;
+	FString LoginPendingPassword;
+	FString LoginStatusText;
+	ERelayLoginCode LastLoginCode = ERelayLoginCode::None;
+	bool bLoginRegisterQueued = false;
+	bool bLoginPending = false;
+	bool bLoginShift = false;
+	bool bLoginCaps = false;
+	bool bLoginInputModeActive = false;
+	int32 LoginFocus = 0;
 public:
 
 	/**

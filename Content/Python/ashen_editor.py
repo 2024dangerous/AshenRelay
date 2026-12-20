@@ -93,6 +93,8 @@ def snapshot():
                          "max_health": optional_call(state, "get_max_health_value"),
                          "stamina": optional_call(state, "get_stamina_value"),
                          "max_stamina": optional_call(state, "get_max_stamina_value"),
+                         "ember_energy": optional_call(state, "get_ember_energy_value"),
+                         "max_ember_energy": optional_call(state, "get_max_ember_energy_value"),
                          "dead": read_bool(state, "is_dead"),
                          "dead_tag": optional_call(state, "has_dead_tag"),
                          "temp_tags": optional_call(state, "get_temporary_state_tag_count"),
@@ -198,7 +200,9 @@ def state_summary(state):
             "health": state.get_health_value(),
             "max_health": state.get_max_health_value(),
             "stamina": state.get_stamina_value(),
-            "max_stamina": state.get_max_stamina_value()}
+            "max_stamina": state.get_max_stamina_value(),
+            "ember_energy": optional_call(state, "get_ember_energy_value"),
+            "max_ember_energy": optional_call(state, "get_max_ember_energy_value")}
 
 
 def server_state_entries():
@@ -248,15 +252,35 @@ def set_probe_health(health):
     return results
 
 
-def set_probe_stamina(stamina):
-    """D03 probe: set Stamina on each server PlayerState to verify cost checks and replication."""
+def set_probe_stamina(stamina, slot=None):
+    """D03 probe: set Stamina on each server PlayerState (or only the given seat) to verify cost checks and replication."""
     results = []
     for world, state in server_state_entries():
+        if slot is not None and state.get_player_slot() != slot:
+            continue
         before = state.get_stamina_value()
         changed = state.set_stamina_for_test(stamina)
-        row = {"world": world.get_path_name(), "ok": bool(changed), "before": before}
+        row = {"world": world.get_path_name(), "slot": state.get_player_slot(), "ok": bool(changed), "before": before}
         row.update(state_summary(state))
         results.append(row)
+    if not results:
+        raise RuntimeError(f"No server PlayerState for stamina probe slot={slot}")
+    return results
+
+
+def set_probe_energy(energy, slot=None):
+    """D12-09 probe: set Ember Energy on each server PlayerState (or only the given seat) to test thresholds and replication."""
+    results = []
+    for world, state in server_state_entries():
+        if slot is not None and state.get_player_slot() != slot:
+            continue
+        before = optional_call(state, "get_ember_energy_value")
+        changed = state.set_ember_energy_for_test(energy)
+        row = {"world": world.get_path_name(), "slot": state.get_player_slot(), "ok": bool(changed), "before": before}
+        row.update(state_summary(state))
+        results.append(row)
+    if not results:
+        raise RuntimeError(f"No server PlayerState for energy probe slot={slot}")
     return results
 
 
@@ -721,6 +745,8 @@ def pie_action(slot, action):
                              "break_progress": optional_call(pawn, "get_boss_break_progress"),
                              "break_count": optional_call(pawn, "get_boss_break_count"),
                              "break_interrupted": optional_call(pawn, "get_boss_break_interrupted_count"),
+                             "ember_mark": optional_call(pawn, "is_ember_marked"),
+                             "ember_mark_seconds": optional_call(pawn, "get_ember_mark_seconds"),
                              "broken": optional_call(pawn, "is_boss_broken"),
                              "broken_seconds": optional_call(pawn, "get_broken_seconds"),
                              "action": pawn.get_enemy_action(), "focus": pawn.get_enemy_target_slot(),
@@ -743,10 +769,19 @@ def pie_action(slot, action):
             row = {"pawn": pawn.get_name(), "slot": state.get_player_slot(), "local": local, "server": authority,
                    "swings": pawn.get_probe_swing_count(), "step": pawn.get_probe_combo_step(),
                    "clips": pawn.get_probe_attack_clips(), "hits": pawn.get_probe_hit_clips(),
+                   "skills": optional_call(pawn, "get_probe_skill_casts"),
+                   "skills2": optional_call(pawn, "get_probe_skill2_casts"),
+                   "ultimates": optional_call(pawn, "get_probe_ultimate_casts"),
+                   "fx": optional_call(pawn, "get_probe_skill_fx_instances"),
+                   "fx_kind": optional_call(pawn, "get_probe_skill_fx_kind"),
                    "temp": state.get_temporary_state_tag_count(), "ping_ms": state.get_ping_in_milliseconds(),
                    "lock": lock.get_name() if lock else None, "pos": xyz(pawn.get_actor_location()),
                    "hp": state.get_health_value(), "max_hp": state.get_max_health_value(),
                    "stamina": state.get_stamina_value(), "max_stamina": state.get_max_stamina_value(),
+                   "ember_energy": optional_call(state, "get_ember_energy_value"),
+                   "ember_energy_max": optional_call(state, "get_max_ember_energy_value"),
+                   "ember_ward": optional_call(state, "is_ember_ward_active"),
+                   "ember_ward_seconds": optional_call(state, "get_ember_ward_seconds"),
                    "dead": bool(read_bool(state, "is_dead")), "speed": pawn.get_velocity().length()}
             if local:
                 camera = pawn.get_component_by_class(unreal.CameraComponent)
@@ -769,11 +804,23 @@ def pie_action(slot, action):
 HUD_SNAPSHOT_FIELDS = (
     "draw_count", "player_rows", "local_slot", "local_health", "local_max_health",
     "local_stamina", "local_max_stamina", "local_dead",
-    "teammate_health", "teammate_max_health", "teammate_stamina", "teammate_max_stamina", "teammate_dead",
+    "local_skill_name", "local_skill_cost", "local_skill_cooldown", "local_skill_ready",
+    "local_skill2_name", "local_skill2_cost", "local_skill2_cooldown", "local_skill2_ready",
+    "local_ember_energy", "local_max_ember_energy",
+    "local_ultimate_name", "local_ultimate_cost", "local_ultimate_cooldown", "local_ultimate_ready",
+    "local_ember_ward", "local_ember_ward_seconds",
+    "teammate_health", "teammate_max_health", "teammate_stamina", "teammate_max_stamina",
+    "teammate_ember_energy", "teammate_max_ember_energy", "teammate_dead",
+    "teammate_ember_ward", "teammate_ember_ward_seconds",
     "boss_visible", "boss_health", "boss_max_health", "boss_phase", "boss_action",
     "boss_warning_seconds", "boss_broken", "boss_broken_seconds",
     "boss_break_progress", "boss_break_count", "boss_break_interrupted",
+    "boss_ember_marked", "boss_ember_mark_seconds",
+    "hit_feedback_count", "hit_feedback_total", "hit_feedback_last_amount",
+    "hit_feedback_last_kind", "hit_feedback_last_age",
     "frame_avg_ms", "frame_p95_ms", "frame_max_ms", "frame_fps", "frame_samples", "ping_ms",
+    "login_required", "local_logged_in", "local_account", "login_ui_active",
+    "login_pending", "login_status", "login_code",
 )
 
 
@@ -811,6 +858,25 @@ def request_round(slot, match_id, action):
     return {"queued": True, "match_id": match_id, "slot": slot, "action": action}
 
 
+def submit_login(slot, action, account, password):
+    """D10-01: submit account/password to a PIE client's local PlayerController login form."""
+    clients = [world for world in unreal.EditorLevelLibrary.get_pie_worlds(True)
+               if unreal.GameplayStatics.get_game_mode(world) is None]
+    clients.sort(key=lambda world: world.get_path_name())
+    if slot < 0 or slot >= len(clients):
+        raise RuntimeError(f"No PIE client at index {slot}")
+    world = clients[slot]
+    pc = unreal.GameplayStatics.get_player_controller(world, 0)
+    if pc is None or not hasattr(pc, "submit_login"):
+        raise RuntimeError("PIE client controller has no login entry")
+    if action in ("type_login", "type_register"):
+        pc.type_login_keys_for_test(account, password, action == "type_register")
+    else:
+        pc.submit_login(account, password, action == "register")
+    return {"queued": True, "slot": slot, "action": action, "account": account,
+            "world": world.get_path_name()}
+
+
 def lobby_snapshot():
     """Read PlayerStates directly: spectators have no combat Character."""
     result = {}
@@ -821,12 +887,15 @@ def lobby_snapshot():
             raise RuntimeError("AshenRelay lobby unavailable in " + world.get_path_name())
         lobby = state.get_lobby_state()
         pawns = {p.player_state: p.get_name() for p in actors(world, unreal.Character) if p.player_state}
-        players = [{"id": p.player_id, "slot": p.get_player_slot(), "character": pawns.get(p)}
+        players = [{"id": p.player_id, "slot": p.get_player_slot(), "character": pawns.get(p),
+                    "account": p.get_account_name() if hasattr(p, "get_account_name") else "",
+                    "logged_in": bool(p.is_logged_in()) if hasattr(p, "is_logged_in") else False}
                    for p in actors(world, unreal.PlayerState) if hasattr(p, "get_player_slot")]
         result[world.get_path_name()] = {
             "server": unreal.GameplayStatics.get_game_mode(world) is not None,
             "match_id": lobby.match_id, "result": lobby.result.name,
             "special": lobby.special_victory, "deadline": lobby.phase_end_time,
+            "login_required": bool(lobby.login_required),
             "seats": [{"ready": s.ready, "rematch": s.rematch, "away": s.away_until,
                        "damage": s.damage_dealt, "contributions": s.break_contributions,
                        "triggers": s.break_triggers, "deaths": s.deaths} for s in lobby.seats],
@@ -876,20 +945,16 @@ def _new_capture_run(base, run=None):
 
 
 def _local_pie_clients():
-    """Return (world, player_slot) for each PIE client world with a locally controlled player."""
+    """Return (world, player_slot) for each local PIE client, including signed-out spectators (slot -1)."""
     clients = []
     for world in unreal.EditorLevelLibrary.get_pie_worlds(True):
         if unreal.GameplayStatics.get_game_mode(world) is not None:
             continue
-        local = None
-        for pawn in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Character):
-            if pawn.is_locally_controlled() and pawn.player_state is not None:
-                local = pawn
-                break
-        if local is None:
+        pc = unreal.GameplayStatics.get_player_controller(world, 0)
+        if pc is None or not pc.is_local_player_controller():
             continue
-        state = local.player_state
-        player_slot = state.get_player_slot() if hasattr(state, "get_player_slot") else -1
+        state = pc.player_state
+        player_slot = state.get_player_slot() if state is not None and hasattr(state, "get_player_slot") else -1
         clients.append((world, player_slot))
     return clients
 
@@ -915,7 +980,7 @@ def pie_screenshot(slot=None, name=None, run=None):
             index = 0
             while True:
                 target = folder / f"AshenRelay_{index:04d}_slot{player_slot}.png"
-                if not target.exists():
+                if not target.exists() and not any(target == existing for existing, _, _ in planned):
                     break
                 index += 1
         if target.exists() or any(target == existing for existing, _, _ in planned):
@@ -997,6 +1062,8 @@ def execute(name, args):
         return {"simulated": args["scenario"], "slot": args["slot"]}
     if name == "pie_round":
         return request_round(**args)
+    if name == "pie_login":
+        return submit_login(**args)
     if name == "pie_lobby":
         return lobby_snapshot()
     if name == "pie_hud":
@@ -1022,7 +1089,9 @@ def execute(name, args):
     if name == "pie_asc_health":
         return set_probe_health(float(args["health"]))
     if name == "pie_asc_stamina":
-        return set_probe_stamina(float(args["stamina"]))
+        return set_probe_stamina(float(args["stamina"]), args.get("slot"))
+    if name == "pie_asc_energy":
+        return set_probe_energy(float(args["energy"]), args.get("slot"))
     if name == "pie_asc_damage":
         return apply_probe_damage(float(args["amount"]))
     if name == "pie_asc_temp_state":

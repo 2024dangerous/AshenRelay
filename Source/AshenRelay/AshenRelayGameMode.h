@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Engine/TimerHandle.h"
 #include "GameFramework/GameModeBase.h"
+#include "AshenRelayAccountStore.h"
 #include "AshenRelayGameMode.generated.h"
 
 class AAshenRelayPlayerState;
@@ -63,7 +64,17 @@ public:
 	float CountdownSeconds = 3.f;
 
 	UPROPERTY(EditDefaultsOnly, Category="AshenRelay|Flow", meta=(ClampMin="1"))
-	float ReconnectGraceSeconds = 10.f;
+	float ReconnectGraceSeconds = 15.f;
+
+	/** D10-01: when true, new connections stay spectators until an account is registered or logged in. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="AshenRelay|Login")
+	bool bRequireLogin = true;
+
+	/** True unless a non-shipping development run disabled the gate with -AshenNoLogin (or legacy probes). */
+	bool IsLoginRequired() const { return bRequireLogin; }
+
+	/** D10-01: server entry called by AAshenRelayPlayerController::ServerLogin. Passwords are never logged. */
+	void RequestLogin(APlayerController* Sender, const FString& Account, const FString& Password, bool bRegister);
 
 	bool AllowsDebugEncounter() const;
 
@@ -88,6 +99,12 @@ private:
 	void ReleaseReservation(int32 Slot);
 	void Admit(APlayerController* NewPlayer);
 	void Reserve(APlayerController* ExitingPC);
+	void EnsureAccounts();
+	void ReturnLogin(APlayerController* PC, ERelayLoginCode Code, const FString& Message, const FString& AccountName);
+	void CompleteLogin(APlayerController* PC, const FAshenRelayAccount& Account, ERelayLoginCode Code);
+	void ActivateSeat(APlayerController* PC, AAshenRelayPlayerState* PS, int32 Slot);
+	TSharedPtr<FAshenRelayAccountStore> AccountStore;
+	TMap<FString, TWeakObjectPtr<APlayerController>> ActiveSessions;
 #if WITH_EDITOR
 	TMap<int32, TWeakObjectPtr<APlayerController>> SimulatedDepartures;
 #endif

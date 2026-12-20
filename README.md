@@ -1,17 +1,24 @@
 # AshenRelay（灰烬链接）
 
-**v0.2.0 · 双人完整对局版本**
+**v0.3.0 · 联机验收、登录门禁与技能体系版本**
 
 基于 Unreal Engine 5.8 的双人联机动作 RPG 战斗原型，采用 UE Dedicated Server 架构，核心战斗与网络同步由 C++/GAS 在服务端权威裁决。
 
 协作入口：[开发规则](AGENTS.md) · [Demo 方向与验收](Docs/ROADMAP.md) · [当前进度与交接](Docs/STATUS.md) · [作品展示与技术复盘](Docs/DEMO.md)
 
+## D10 独立进程验收
+
+[复测说明、结果与打包限制](Docs/D10.md) · [三进程脚本](Tools/D10/run.ps1) · [Windows 打包脚本](Tools/D10/package.ps1)
+
 ## D09 正式对局（双人完整对局）
 
-1. 在试炼场使用 Play As Client，两个客户端，单进程。正式局不要加 `-AshenBoss`、`-AshenEncounter` 或手动生成敌人。
-2. 两人分别按 **R** 准备，倒计时 3 秒内可按 **C** 取消。Boss 在 0 号玩家前方出现。第三名玩家旁观。
-3. WASD 移动，左键连段，左 Shift 闪避，中键锁定，Tab 切换。个人死亡 5 秒后重生，全员死亡直接判负，同帧击杀 Boss 与团灭触发「余烬同归」。
-4. 结算查看伤害、破防贡献、触发和死亡数。双方分别按 **Y** 确认再战，下一局再按 **R** 准备。掉线宽限为 10 秒，恢复原参战席需要相同的有效网络身份。没有自动重连界面。
+1. 进入试炼场后每个本地客户端先显示登录面板（默认登录门禁）：Tab 切换输入框、Enter 登录（焦点在 REGISTER 时注册）、鼠标可点击输入框和按钮。注册账号后按最低空槽入座（默认 2 席），未登录连接保持旁观、不占席位、不计入对局人数，也不能准备。登录验证失败（账号已存在、密码错误、同账号已在战斗中）会在面板底部显示状态且不分配席位。账号库保存在服务端 `Saved/AshenRelay/Accounts.json`（可加 `-AshenAccountFile=` 改路径），只保存随机盐和迭代 SHA1 哈希，不保存明文密码；测试账号 `pa*`/`pb*` 会留在本地文件内，不入库。
+2. 在试炼场使用 Play As Client，两个客户端，单进程。正式局不要加 `-AshenBoss`、`-AshenEncounter` 或手动生成敌人。
+3. 登录入座后两人分别按 **R** 准备，倒计时 3 秒内可按 **C** 取消。Boss 在 0 号玩家前方出现。战斗中 **R** 改为施放本席位终极技（见下方 D12 章节）。第三名玩家旁观。
+4. WASD 移动，左键连段，左 Shift 闪避，中键锁定，Tab 切换。个人死亡 5 秒后重生，全员死亡直接判负，同帧击杀 Boss 与团灭触发「余烬同归」。
+5. 结算查看伤害、破防贡献、触发和死亡数。双方分别按 **Y** 确认再战，下一局再按 **R** 准备。掉线宽限为 15 秒；宽限内用同一账号重新登录会按账号取回原槽位、原 PlayerState/ASC 与统计数据并重建 Pawn（HUD 状态显示 `Signed in, seat restored`），超时判负或释放槽位。没有自动重连界面，需要重新登录。
+
+自动化联调可用非 Shipping 启动参数 `-AshenNoLogin`（以及旧探针 `-AshenD03Probe`、`-AshenNetProbe`）临时旁路登录门禁；`-AshenD10Probe` 不旁路，由探针自动注册 `d10p<pid>` 账号登录。正式试玩不要带这些参数。
 
 运行 `pie_test_rounds` 可在干净的双客户端 PIE 配置下复测三局。规则与限制见 [D09 说明](Docs/D09-00-RULES.md)。
 
@@ -40,9 +47,42 @@ Boss 进入攻击预警（震地或扇形斩）时，两名不同玩家在同一
 
 使用 `-AshenBoss` 或 `pie_test_break`（自行按局生成 Boss，只需干净试炼场，不要同时开启自动遭遇开关）体验/验收。`pie_test_break` 分成功、失败、中断三局在三端核对上述状态和 `Broken` 窗口内伤害。
 
+## D12 玩家主动技能与连携（守焰震荡 / 逐烬穿刺 / 守焰回燃 / 逐烬爆燃 / 余烬回响 / 爆燃共鸣 / 余烬护幕 / 余烬能量与 R 键终极技）
+
+两名入座玩家按席位各拥有两个 GAS 主动技能（旁观席无技能）：第一技能按 **E**、第二技能按 **Q** 施放，战斗中另有 **R** 键席位终极技（消耗 100 余烬能量）；PIE 自动化入口为 `pie_action` 的 `skill` / `skill2` / `ultimate` 动作，经拥有客户端 RPC；`key_e` / `key_q` / `key_r` 则经 `PC->InputKey` 模拟真实按键走输入绑定：
+
+- **0 号席位 · E · Ember Nova（守焰震荡）**：近身范围（半径 340 cm，对范围内所有符合条件的敌人），基础伤害 30，消耗 30 体力，冷却 5 秒。
+- **1 号席位 · E · Cinder Lance（逐烬穿刺）**：前方直线通道（长 620 cm、半宽 90 cm），基础伤害 40，消耗 25 体力，冷却 4 秒。
+- **0 号席位 · Q · Ember Mend（守焰回燃）**：为自身与 520 cm 内存活的入座队友恢复 30 体力（受体力上限截断；已死亡/旁观者不治疗），并为其施加约 4 秒的 `State.EmberWard` 减伤护盾（受到伤害 -30%），消耗 20 体力，冷却 8 秒。
+- **1 号席位 · Q · Cinder Flare（逐烬爆燃）**：前方 520 cm、±70° 扇形内符合条件的敌人，基础伤害 20（不施加烬印；命中带烬印目标时与 Cinder Lance 同样共鸣 ×1.5（20→30）、消耗印记并触发余烬回响；Boss `Broken` 期间另乘 1.5），消耗 15 体力，冷却 6 秒。
+
+技能由服务器权威裁决：`UAshenRelayPlayerSkillAbility`（ServerOnly、InstancedPerActor）走 GAS `CommitAbility` 校验体力与冷却（原生 GE，冷却带 `Effect.Respawn.Persist`，死亡重生后保留剩余冷却）；生命/体力不足或处于死亡/倒地/眩晕时不能施放，冷却中或体力不足的请求被 `ServerSkill` / `ServerSkill2` 拒绝且不扣资源、不播表现。基类 `ApplySkillToTarget` 为效果钩子：伤害技能默认经 `UAshenRelayCombatStatics::ApplyDamage`（附带 Boss `Broken` 倍率、技能联动倍率），Ember Mend 覆盖为对目标玩家 ASC 施加 `UAshenRelayStaminaRestoreEffect`（SetByCaller `Data.Heal`）。伤害目标过滤与普攻一致（非玩家 `MeleeTarget`、存活且有 ASC、有视线），对 Boss 生效并计入现有 Boss 仇恨与协同破防进度（同一次预警内两名不同玩家各命中一次即可协同破防，技能与普攻共用该计数）。成功后通过 `MulticastSkill(Kind)` 向客户端广播表现（复用现有攻击动画 + 约 0.35 秒地面网格：0 号橙色环、1 号蓝色前方长条、2 号绿色治疗环、3 号橙色前方扇形轮廓），服务端与专用服务器不播放。以上数值为试调值。
+
+**烬印共鸣（D12-02 / D12-05）**：Ember Nova 命中存活敌人时附加 6 秒 **Ember Mark（烬印）**；Cinder Lance 命中带烬印的敌人时伤害 ×1.5（基础 40→60，再乘 Boss `Broken` 1.5 倍），并在命中后消耗印记（无论是否致死），无印记时仍为 40；D12-05 起 **Cinder Flare** 命中带烬印敌人同样共鸣 ×1.5（20→30，再乘 Boss `Broken` 倍率）并消耗印记，无印记时仍为 20，且 Cinder Flare 不施加印记。印记自然到期或敌人死亡时清除，无额外冷却。印记与到期时刻由服务器复制，客户端按同步时钟计算剩余秒数，Boss 面板标题行末尾显示 `Ember Mark %.1fs`。以上为试调值。
+
+**余烬回响（D12-04 / D12-05）**：Cinder Lance 或 Cinder Flare（D12-05）命中带烬印敌人并实际消耗印记时（目标因此次命中存活；致死命中或印记已过期/已清除不触发），服务器为双方存活入座玩家（含施法者）各恢复 10 体力（受体力上限截断），无额外冷却；该回馈与烬印共鸣共用同一消耗事件（基类 `ConsumeEmberMarkAndEcho`），经由 `UAshenRelayStaminaRestoreEffect`（SetByCaller `Data.Heal`）施加到目标玩家 ASC，体力变化随属性复制反映到双方 HUD。无印或未消耗印记的技能不触发回响。数值为试调值。
+
+**余烬护幕（D12-06 / D12-07）**：Ember Mend 在恢复体力的同时为每个被治疗目标施加约 4 秒的 `State.EmberWard`（受到伤害 -30%，例如 20→14），到期自动清除、重生时作为临时状态清除（不跨重生保留）。减伤在唯一伤害管线 `UAshenRelayCombatStatics::ApplyDamage` 内按 `State.EmberWard` 标签乘 0.7 完成，只影响携带护幕的玩家受击（Boss/敌人/探针伤害均适用），不改变技能/普攻对敌人的输出，也不影响 Boss `Broken` 倍率。护幕状态由服务器 `AAshenRelayPlayerState` 复制 `bEmberWardActive`/`EmberWardUntil`（按服务器时钟计算剩余秒数，到期归零，重生清除），本地与队友面板标题行在护幕期间追加 `Ward %.1fs`（D12-07）。数值为试调值。
+
+**第二技能（D12-03）**：Q 键经 `RequestSkill2` → `ServerSkill2` RPC → `TryActivateSecondSkillForServer()` 触发；`EnsureStartupAbilitiesGranted` 为入座玩家额外授予第二技能后，每名入座玩家 ASC 共 3 个能力（Strike + E 席位技能 + Q 第二技能，旁观席 0）。第二技能同样由服务器权威校验体力/冷却/死亡/倒地/眩晕；冷却中或体力不足的请求被拒绝且不扣资源、不广播，成功施放会取消进行中的近战攻击窗。Ember Mend 以施法者为源、目标为队伍玩家（入座且存活）的 ASC，跨端体力通过属性复制；Cinder Flare 复用统一的敌人目标过滤、伤害管线与协同破防计数，不施加烬印；D12-05 起对带烬印目标使用与 Cinder Lance 相同的共鸣倍率（×1.5）、命中后消耗印记并触发余烬回响。
+
+**余烬能量与 R 键终极技（D12-09）**：每名入座玩家新增服务器权威的 **Ember Energy（余烬能量，0..100，复制到客户端）**：普攻命中 +10、技能命中非玩家目标 +15、余烬回响 +10，探针 `pie_asc_energy` 可设置（超过上限截断到 100），自动或手动重生清零。能量达到 100 且终极技不在冷却时，按 **R** 施放本席位终极技（`pie_action` 的 `key_r` 经 `PC->InputKey` 模拟真实按键，`ultimate` 直接请求；控制器与角色均绑定 R，处于战斗或存在存活 Boss 时由 `AAshenRelayPlayerController::ReadyInput` 转发到角色 `RequestUltimate`，非战斗阶段仍为大厅准备键）：
+- **0 号席位 · R · Ember Requiem（余烬安魂）**：消耗 100 能量，冷却 12 秒；对 500 cm 内符合条件的敌人造成 40 伤害并施加 6 秒烬印，同时为 700 cm 内入座存活玩家恢复 40 体力并施加约 4 秒余烬护幕。
+- **1 号席位 · R · Cinder Cataclysm（爆燃天灾）**：消耗 100 能量，冷却 10 秒；前方 700 cm、±80° 扇形内符合条件的敌人受到 60 伤害（带烬印目标 ×1.5=90），命中带烬印目标时消耗印记并触发余烬回响（双方存活入座玩家各 +10 体力、+10 能量）。
+
+终极技同样由服务器权威校验：仅施法者支付 100 能量；能量不足、死亡/倒地、冷却中或闪避中被拒绝且不产生消耗与表现；冷却 GE 带 `Effect.Respawn.Persist`，重生后保留剩余冷却。数值均为试调值。
+
+**终极技表现与命中反馈（D11-02）**：施放成功经既有 `MulticastSkill(Kind)` 广播客户端表现（约 0.35 秒后自动清除，权威/服务端不播放）：Kind 4 为 700 cm 绿环 + 500 cm 琥珀环（共 112 段），Kind 5 为前方 700 cm ±80° 绯红扇形（40 弧段 + 6 辐条，共 46 段）。命中反馈飘字新增 `PlayerUltimate`（`kind` 5，金黄色、按 ×1.35 放大）用于两种终极技的 40 / 90 伤害。`pie_hud` 增加 `local_ember_energy`、`local_max_ember_energy`、`teammate_ember_energy`、`teammate_max_ember_energy`、`local_ultimate_name`、`local_ultimate_cost`、`local_ultimate_cooldown`、`local_ultimate_ready`，`pie_action` 玩家行增加 `ember_energy`、`ember_energy_max`、`ultimates`（已播放终极技 cue 次数）；HUD 本地与队友面板新增能量条与 `EN x/100`，本地面板新增 `[R] <终极技名>` 的 `Ready` / `Cooldown x.xs` / `Need x energy` 状态行，并相应调整面板高度与窄屏 Boss 面板位置避免重叠。
+
+HUD 玩家面板显示 `[E] Ember Nova` / `[E] Cinder Lance` 及 `[Q] Ember Mend` / `[Q] Cinder Flare` 的 `Ready` / `Cooldown` / `Need stamina` 状态，Boss 面板标题行在被烬印标记时追加 `Ember Mark %.1fs`，本地与队友面板标题行在余烬护幕期间追加 `Ward %.1fs`；`pie_hud` 读取 `local_skill_name`、`local_skill_cost`、`local_skill_cooldown`、`local_skill_ready`、`local_skill2_name`、`local_skill2_cost`、`local_skill2_cooldown`、`local_skill2_ready`、`boss_ember_marked`、`boss_ember_mark_seconds`、`local_ember_ward`、`local_ember_ward_seconds`、`teammate_ember_ward`、`teammate_ember_ward_seconds`、`hit_feedback_count`、`hit_feedback_total`、`hit_feedback_last_amount`、`hit_feedback_last_kind`、`hit_feedback_last_age`，`pie_action` 玩家行 `skills` 为已播放技能 cue 次数、`skills2` 为第二技能 cue 次数、`ember_ward`/`ember_ward_seconds` 为护幕状态与剩余秒数，Boss 行 `ember_mark`/`ember_mark_seconds` 为烬印状态与剩余秒数；`pie_asc_stamina` 支持可选 `slot` 只设置该席位服务器 PlayerState 的体力。`pie_test_skill` 在干净 `L_ProvingGround` 下用 `-AshenNoLogin`（或其它登录旁路）编辑器验收：先 0 号召唤 Boss、Nova 命中推进破防 1/2 并施加 6 秒烬印，再 1 号带印 Lance 命中（伤害 60）完成协同破防、消耗印记并为双方回复 10 体力（0 号 70→80、1 号 100−25+10→85），随后验证冷却中与体力不足拒绝、冷却后补满体力无印 Lance（伤害 40、不触发回响）；最后验证 Q 技能：Ember Mend（40/30 → 50/60，消耗 20 并共恢复 60）、无印 Cinder Flare（Boss 110→90、消耗 15），两者 HUD 字段、cue 计数与冷却中/低体力拒绝；再验证 D12-05 爆燃共鸣：0 号召唤 Nova 重新施加烬印（Boss 90→60、0 号体力 70），1 号带印 Flare 命中（伤害 30、Boss 60→30、消耗印记）并为双方回复 10 体力（0 号 70→80、1 号 100−15+10→95），核对 HUD 冷却/体力与印记清除；再验证 D12-06/D12-07 余烬护幕：Ember Mend 施加护幕后，三端玩家行 `ember_ward` 为 true 且剩余秒数 >0，两端 HUD 本地/队友面板 `local_ember_ward`/`teammate_ember_ward` 为 true 且剩秒 >0；满血 100 的 20 伤害探测仅掉 14（`Ward=1`、100→86），等待约 4 秒到期后三端 `ember_ward` 归 false/0、两端 HUD 护幕字段归 false，再探测恢复满额 20（`Ward=0`、100→80）；最后停止 PIE 并验证恢复；默认登录门禁场景另由 `pie_test_login` 回归。
+
+**验收与回归（D12-08）**：`pie_test_skill` 新增 `suite` 参数——`main`（默认，原有 Boss 技能链路）、`edges`（边界与协作套件）、`all`（串联两者并汇总 issues）。`edges` 覆盖：`pie_action` 的 `key_e` / `key_q`（`PC->InputKey` 模拟按下、下一帧派发、0.1 秒后抬起，经真实输入绑定触发技能）；普通近战敌人（`enemy` 动作生成）上的 Nova 施印、带印 Lance ×1.5 与余烬回响（含 95 体力 +10 截断到 100）、Flare 致死（无回响）与无印基线、致死带印 Lance 不触发回响、护幕下 Jab 10→7；临时状态（`pie_asc_temp_state` 含 +20 体力上限）与死亡时 E/Q 拒绝且不扣资源、无 cue；手动重生（`pie_respawn client`，需 `-AshenAllowManualRespawn`）清除临时状态与护幕并保留冷却 GE；自动重生（约 5 秒）清除护幕并保留冷却 GE；Boss `Broken` 下 Nova 与带印 Lance 叠加倍率（40×1.5×1.5=90）且护幕不削弱对 Boss 输出。默认登录门禁下 `_skill_pie_start` 会自动注册并登录两个测试账号，因此 `pie_test_skill` 不再必须 `-AshenNoLogin`（运行 `edges`/`all` 需 `-AshenAllowManualRespawn`）。`pie_action` 的 `approach` 在无 Boss 时对首个存活普通敌人保持 300 cm 停距。本轮同时修复属性集即时 GE 治疗写 Stamina BaseValue 未按上限截断的问题（新增 `PreAttributeBaseChange`，与 `PreAttributeChange` 共用截断），确保满体力治疗不会造成后续扣费异常。
+
+**命中反馈飘字（D11-01）**：所有真实伤害统一经 `UAshenRelayCombatStatics::ApplyDamage` 产生，按来源标记 `EAshenRelayHitFeedbackKind`（`0` 普攻、`1` 技能、`2` 普通敌人近战、`3` Boss 攻击、`4` 调试伤害）；仅在目标生命实际下降后，服务器以受害者化身位置（玩家取 Pawn，敌人/探针靶取自身）头顶上方生成事件，由 `AAshenRelayGameState::QueueHitFeedback` 在服务端 `Tick` 内通过 `MulticastHitFeedback` 多播到所有客户端（拒绝、免疫或未掉血不产生，单次伤害只产生一条，不重复）。两端 `AAshenRelayHUD` 为活动事件绘制向上漂移并逐类型着色的伤害数字，约 1.1 秒后自动过期清除、无残留；`pie_hud` 读取 `hit_feedback_count`（活动飘字数）、`hit_feedback_total`（累计收到事件数）、`hit_feedback_last_amount`、`hit_feedback_last_kind`、`hit_feedback_last_age`。本地验收 `pie_test_feedback`（需干净 `L_ProvingGround` 且非 PIE；默认登录门禁自动注册账号，失败时可用 `-AshenNoLogin`；敌人夹具需 `-AshenAllowManualRespawn`）分两个 PIE 会话核对普攻（20）、Ember Nova（30）、调试伤害（8，两玩家各一条）、普通敌人 Jab（10）与 Boss Quake（16，同时命中两玩家）五类事件在两端 HUD 各出现一次、总数按事件去重累加、约 1.1 秒后清除且不再递增，并验证第二会话基线归零与地图恢复。本轮未加入音效、粒子、镜头震动与受击动画（项目当前无音频资源）。D11-02 起飘字类型新增 `PlayerUltimate`（`kind` 5，金黄色 ×1.35 放大），用于 Ember Requiem（40）与 Cinder Cataclysm（90）的终极技命中反馈。
+
 ## D07 客户端 HUD 与性能观测
 
-本地网络客户端会自动创建 `AAshenRelayHUD`（`AHUD` Canvas 绘制，服务端世界不创建），只读取已复制数据：左列本地/队友生命与体力条（死亡标记）；宽视口（宽度 ≥ 840）时右列顶部为 Boss 血条/阶段/当前动作/预警剩余秒数/协同破防进度（`Break n/2`）/破防次数与中断次数/`Broken` 倒计时，下方为性能面板（FPS、平均/P95/最大毫秒、Samples、Ping），窄视口（如浮动 PIE 窗口）依次堆叠在玩家面板下方。`AAshenRelayGameState` 同时维护本地 4096 帧滚动窗口的帧间隔采样（不复制），每 600 帧输出一条 `[PIE Net][AAshenRelayGameState][FrameStats]` 日志。
+本地网络客户端会自动创建 `AAshenRelayHUD`（`AHUD` Canvas 绘制，服务端世界不创建），只读取已复制数据：左列本地/队友生命与体力条（死亡标记）；本地玩家面板下方依次显示当前席位第一技能 `[E] <技能名>` 与第二技能 `[Q] <技能名>` 的 `Ready` / `Cooldown x.xs` / `Need <消耗> stamina` 状态。宽视口（宽度 ≥ 840）时右列顶部为 Boss 血条/阶段/当前动作/预警剩余秒数/协同破防进度（`Break n/2`）/破防次数与中断次数/`Broken` 倒计时（带烬印时标题行末尾显示 `Ember Mark %.1fs`），下方为性能面板（FPS、平均/P95/最大毫秒、Samples、Ping），窄视口（如浮动 PIE 窗口）依次堆叠在玩家面板下方。`AAshenRelayGameState` 同时维护本地 4096 帧滚动窗口的帧间隔采样（不复制），每 600 帧输出一条 `[PIE Net][AAshenRelayGameState][FrameStats]` 日志。
 
 使用 `pie_hud` 读取每个 PIE 世界最近一帧的 HUD 快照，使用 `pie_frame_stats` 读取或重置（`reset=true`）各世界帧耗时。`pie_test_battle` 在干净试炼场同一 PIE 局内连续两轮完整 Boss 战斗（含阶段切换、协同破防与最终击杀），逐阶段核对两客户端 HUD 与三端复制状态，记录 Ping、帧耗时与跨端位置差，结束后恢复原地图。数值均为试调值。
 
@@ -54,6 +94,6 @@ Boss 进入攻击预警（震地或扇形斩）时，两名不同玩家在同一
 
 ## 本地测试
 
-AshenMCP 通过 stdio 为代理提供编辑器命令（见 [Tools/AshenMCP](Tools/AshenMCP/ROADMAP.md)）。在编辑器打开且队列就绪时，`pie_test_pair` 验证双人三端身份/角色，`pie_test_respawn` 验证 client 与 server 两轮重生、ASC 归属/Avatar 重绑/统一接口/授予与委托不重复及属性复制，`pie_test_break` 验证 D06 协同破防的成功、失败、中断与 `Broken` 窗口，`pie_test_battle` 验证 D07 同局两轮完整 Boss 战斗、客户端 HUD 快照、帧耗时与弱网同步记录，`pie_test_demo` 采集 D08 演示截图与帧序列；`pie_test_lock` 验证敌人优先锁定与本地镜头隔离，`pie_lobby` 核对阶段、人数与角色归属，`pie_test_rounds` 与 `pie_test_round_edges` 验证 D09 正式三局及取消、团灭、同帧「余烬同归」、掉线宽限/重连、补位和再战清理。
+AshenMCP 通过 stdio 为代理提供编辑器命令（见 [Tools/AshenMCP](Tools/AshenMCP/ROADMAP.md)）。在编辑器打开且队列就绪时，`pie_test_pair` 验证双人三端身份/角色，`pie_test_respawn` 验证 client 与 server 两轮重生、ASC 归属/Avatar 重绑/统一接口/授予与委托不重复及属性复制，`pie_test_break` 验证 D06 协同破防的成功、失败、中断与 `Broken` 窗口，`pie_test_battle` 验证 D07 同局两轮完整 Boss 战斗、客户端 HUD 快照、帧耗时与弱网同步记录，`pie_test_demo` 采集 D08 演示截图与帧序列；`pie_test_lock` 验证敌人优先锁定与本地镜头隔离，`pie_lobby` 核对阶段、人数与角色归属，`pie_test_rounds` 与 `pie_test_round_edges` 验证 D09 正式三局及取消、团灭、同帧「余烬同归」、掉线宽限/重连、补位和再战清理，`pie_login` 驱动登录面板（`login`/`register`/`type_login`/`type_register`），`pie_test_login` 验证默认登录门禁、加盐账号库、入座、重复登录拒绝与同账号宽限恢复，`pie_test_skill` 验证 D12-01～D12-08 两名玩家差异化 GAS 主动技能（守焰震荡/逐烬穿刺/守焰回燃/逐烬爆燃）及烬印共鸣、余烬回响、爆燃共鸣的消耗、冷却、协同破防推进、印记施加与消耗、带印 ×1.5（Cinder Lance 与 Cinder Flare）与无印基线、消耗印记后双方 +10 体力与无印不回气、第二技能恢复/扇形伤害/拒绝、余烬护幕的减伤/状态复制/本地与队友面板 `Ward x.xs` 可见及到期清除、HUD 与复制表现（`suite` 默认 `main`；`edges`/`all` 另含 `key_e`/`key_q` 模拟按键、普通近战敌人、临时状态/死亡拒绝、手动与自动重生、体力上限截断、Boss `Broken` 叠加，需 `-AshenAllowManualRespawn`；默认登录门禁下自动注册测试账号，旧回归仍可在 `-AshenNoLogin` 下运行）。`pie_test_feedback` 验证 D11-01 命中反馈飘字：普攻（PlayerBasic 20）、Ember Nova（PlayerSkill 30）、调试伤害 `pie_asc_damage`（Debug 8，两玩家各一条）、普通敌人 Jab（EnemyMelee 10）与 Boss Quake（BossAttack 16，两玩家各一条）在两端 HUD 各出现一次，约 1.1 秒后活动飘字清零、累计事件数不再递增且不重复，第二会话基线归零并恢复地图（默认门禁自动注册账号或 `-AshenNoLogin`，敌人夹具需 `-AshenAllowManualRespawn`）。`pie_test_ultimate` 验证 D12-09/D11-02 终极技全链路：4 能力授予、Ember Energy 复制与 150→100 截断、HUD 能量/终极技名称与就绪、死亡/低能量/冷却拒绝、自动重生清零、Boss 普攻 +10 与 Ember Nova +15、`key_r` 注入 Ember Requiem（40 伤害、6 s 烬印、双方 +40 体力与 4 s 护幕、施法者扣 100 能量、Kind 4 FX 112 段与 Kind 5 40 飘字）、`ultimate` 触发 Cinder Cataclysm（带印 ×1.5=90、消耗印记、余烬回响 +10 体力/+10 能量、Kind 5 FX 46 段与 90 飘字）及冷却中满能量 R 键被拒（需 `-AshenAllowManualRespawn`，默认门禁自动注册账号）；`pie_asc_energy` 为能量探针。当前 AshenMCP 2.0.0-beta.37 共 244 个工具。
 
 独立 DS 的本地验收见 [STATUS.md](Docs/STATUS.md) 的 D01-03 交接：`Saved/AshenMCP/ds_probe.py`（本地辅助）启停三进程并解析 `Saved/Logs/DSProbe/` 日志，报告写到 `Saved/AshenMCP/Reports/d01-03-ds.json`。

@@ -108,3 +108,101 @@ UAshenRelayTemporaryBuffEffect::UAshenRelayTemporaryBuffEffect()
 	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Clear);
 	Modifiers.Add(MakeAdditiveModifier(UAshenRelayAttributeSet::GetMaxStaminaAttribute(), 20.f));
 }
+
+UAshenRelayNovaCostEffect::UAshenRelayNovaCostEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeAdditiveModifier(UAshenRelayAttributeSet::GetStaminaAttribute(), -30.f));
+}
+
+UAshenRelayNovaCooldownEffect::UAshenRelayNovaCooldownEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(5.f));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Persist);
+	AddGrantedTags({ AshenRelayGameplayTags::Cooldown_Nova });
+}
+
+UAshenRelayLanceCostEffect::UAshenRelayLanceCostEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeAdditiveModifier(UAshenRelayAttributeSet::GetStaminaAttribute(), -25.f));
+}
+
+UAshenRelayLanceCooldownEffect::UAshenRelayLanceCooldownEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(4.f));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Persist);
+	AddGrantedTags({ AshenRelayGameplayTags::Cooldown_Lance });
+}
+
+UAshenRelayEmberMendCostEffect::UAshenRelayEmberMendCostEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeAdditiveModifier(UAshenRelayAttributeSet::GetStaminaAttribute(), -20.f));
+}
+
+UAshenRelayEmberMendCooldownEffect::UAshenRelayEmberMendCooldownEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(8.f));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Persist);
+	AddGrantedTags({ AshenRelayGameplayTags::Cooldown_EmberMend });
+}
+
+UAshenRelayStaminaRestoreEffect::UAshenRelayStaminaRestoreEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeSetByCallerModifier(UAshenRelayAttributeSet::GetStaminaAttribute(), AshenRelayGameplayTags::Data_Heal));
+}
+
+UAshenRelayEmberWardEffect::UAshenRelayEmberWardEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(UAshenRelayEmberWardEffect::WardDurationSeconds));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Clear);
+	AddGrantedTags({ AshenRelayGameplayTags::State_EmberWard });
+}
+
+UAshenRelayCinderFlareCostEffect::UAshenRelayCinderFlareCostEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeAdditiveModifier(UAshenRelayAttributeSet::GetStaminaAttribute(), -15.f));
+}
+
+UAshenRelayCinderFlareCooldownEffect::UAshenRelayCinderFlareCooldownEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(6.f));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Persist);
+	AddGrantedTags({ AshenRelayGameplayTags::Cooldown_CinderFlare });
+}
+
+UAshenRelayUltimateCostEffect::UAshenRelayUltimateCostEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeAdditiveModifier(UAshenRelayAttributeSet::GetEmberEnergyAttribute(), -100.f));
+}
+
+UAshenRelayEmberEnergyGainEffect::UAshenRelayEmberEnergyGainEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::Instant;
+	Modifiers.Add(MakeSetByCallerModifier(UAshenRelayAttributeSet::GetEmberEnergyAttribute(), AshenRelayGameplayTags::Data_Energy));
+}
+
+UAshenRelayRequiemCooldownEffect::UAshenRelayRequiemCooldownEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(12.f));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Persist);
+	AddGrantedTags({ AshenRelayGameplayTags::Cooldown_EmberRequiem });
+}
+
+UAshenRelayCataclysmCooldownEffect::UAshenRelayCataclysmCooldownEffect()
+{
+	DurationPolicy = EGameplayEffectDurationType::HasDuration;
+	DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(10.f));
+	AddAssetTag(AshenRelayGameplayTags::Effect_Respawn_Persist);
+	AddGrantedTags({ AshenRelayGameplayTags::Cooldown_CinderCataclysm });
+}

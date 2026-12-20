@@ -24,6 +24,10 @@ AAshenRelayGameState::AAshenRelayGameState()
 void AAshenRelayGameState::BeginPlay()
 {
 	Super::BeginPlay();
+#if !UE_BUILD_SHIPPING
+	bNetworkExercise = FParse::Param(FCommandLine::Get(), TEXT("AshenD10Probe"))
+		&& (GetNetMode() == NM_DedicatedServer || GetNetMode() == NM_ListenServer || GetNetMode() == NM_Client);
+#endif
 
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameState][BeginPlay] World=%s GameState=%s LocalRole=%s Players=%d"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *UEnum::GetValueAsString(GetLocalRole()), PlayerArray.Num());
@@ -32,6 +36,24 @@ void AAshenRelayGameState::BeginPlay()
 void AAshenRelayGameState::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+#if !UE_BUILD_SHIPPING
+	if (bNetworkExercise) TickNetworkExercise();
+#endif
+
+	if (GetNetMode() == NM_Client && HitFeedbacks.Num() > 0)
+	{
+		PruneHitFeedbacks(GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0);
+	}
+	if (GetNetMode() != NM_Client && PendingHitFeedbacks.Num() > 0)
+	{
+		// D11-01: flush queued damage events from the server tick so NetMulticast always runs in a normal world-tick context.
+		TArray<FRelayHitFeedback> Batch = MoveTemp(PendingHitFeedbacks);
+		PendingHitFeedbacks.Reset();
+		for (const FRelayHitFeedback& Entry : Batch)
+		{
+			MulticastHitFeedback(Entry.Location, Entry.Amount, Entry.Kind);
+		}
+	}
 
 	if (FMath::IsFinite(DeltaSeconds) && DeltaSeconds > 0.f)
 	{
@@ -56,6 +78,59 @@ void AAshenRelayGameState::Tick(float DeltaSeconds)
 			}
 		}
 	}
+}
+
+void AAshenRelayGameState::PruneHitFeedbacks(double Now)
+{
+	HitFeedbacks.RemoveAll([this, Now](const FRelayHitFeedback& Entry)
+	{
+		return Now - Entry.ReceivedAt > HitFeedbackLifetimeSeconds;
+	});
+}
+
+void AAshenRelayGameState::QueueHitFeedback(const FVector& Location, float Amount, EAshenRelayHitFeedbackKind Kind)
+{
+	if (GetNetMode() == NM_Client)
+	{
+		return;
+	}
+	if (PendingHitFeedbacks.Num() >= 32)
+	{
+		PendingHitFeedbacks.RemoveAt(0);
+	}
+	FRelayHitFeedback Entry;
+	Entry.Location = Location;
+	Entry.Amount = Amount;
+	Entry.Kind = Kind;
+	PendingHitFeedbacks.Add(Entry);
+}
+
+void AAshenRelayGameState::MulticastHitFeedback_Implementation(FVector_NetQuantize Location, float Amount, EAshenRelayHitFeedbackKind Kind)
+{
+	// The server is the only sender; clients cache the event locally for the HUD floating number.
+	if (GetNetMode() != NM_Client || !GetWorld())
+	{
+		return;
+	}
+	const double Now = GetWorld()->GetTimeSeconds();
+	PruneHitFeedbacks(Now);
+	if (HitFeedbacks.Num() >= 16)
+	{
+		HitFeedbacks.RemoveAt(0);
+	}
+	FRelayHitFeedback Entry;
+	Entry.Location = Location;
+	Entry.Amount = Amount;
+	Entry.Kind = Kind;
+	Entry.ReceivedAt = Now;
+	HitFeedbacks.Add(Entry);
+	++HitFeedbackTotal;
+	LastHitFeedbackAmount = Amount;
+	LastHitFeedbackKind = Kind;
+	LastHitFeedbackReceivedAt = Now;
+	bHasHitFeedback = true;
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayGameState][HitFeedback] World=%s Amount=%.1f Kind=%d Location=%s Active=%d Total=%d"),
+		*GetPathNameSafe(GetWorld()), Amount, int32(Kind), *Location.ToString(), HitFeedbacks.Num(), HitFeedbackTotal);
 }
 
 void AAshenRelayGameState::EnsureFrameStatsCached() const

@@ -21,7 +21,8 @@ public class AshenRelay : ModuleRules
 			"StateTreeModule",
 			"GameplayStateTreeModule",
 			"UMG",
-			"Slate"
+			"Slate",
+			"Json"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[] { "PhysicsCore" });

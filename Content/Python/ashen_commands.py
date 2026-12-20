@@ -281,9 +281,9 @@ COMMANDS = {
     "level_create": ("Create and open a new map at an unused path. Requires clean editor.", {"path":PATH}),
     "level_open": ("Open an existing map. Requires clean editor.", {"path":PATH}),
     "pie_snapshot": ("Read player IDs, network roles, positions and velocities per PIE world.", {}),
-    "pie_action": ("PIE only. Queue one owning-client action by slot (0-2, probe range), spawn one server fixture (boss/enemy/target, or target_side for a second lateral Lockable probe target beside target), or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include pawn name, max health, stamina, dead.",
+    "pie_action": ("PIE only. Queue one owning-client action by slot (0-2, probe range; skill casts the seat active skill: slot 0 Ember Nova, slot 1 Cinder Lance; skill2 casts the seat second skill: slot 0 Ember Mend, slot 1 Cinder Flare; ultimate casts the seat R ultimate: slot 0 Ember Requiem, slot 1 Cinder Cataclysm; key_e/key_q/key_r inject the real E/Q/R key through the owning PlayerController input stack), spawn one server fixture (boss/enemy/target, or target_side for a second lateral Lockable probe target beside target), or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include pawn name, max health, stamina, Ember Energy/max, dead, skill/second-skill/ultimate cue casts and the last skill FX kind.",
                    {"slot":{"type":"integer","minimum":0,"maximum":2},
-                    "action":{"type":"string","enum":["read","move","approach","dodge","lock","cycle","attack","target","target_side","combo","cancel","enemy","defeat_player","boss","boss_cover","retreat"]}}),
+                    "action":{"type":"string","enum":["read","move","approach","dodge","lock","cycle","attack","skill","skill2","ultimate","key_e","key_q","key_r","target","target_side","combo","cancel","enemy","defeat_player","boss","boss_cover","retreat"]}}),
     "pie_round_fixture": ("Isolated PIE only: simulate a seat leaving, returning or being replaced without dropping the socket, or inject simultaneous lethal damage to test Last Ember.",
                           {"slot":{"type":"integer","minimum":0,"maximum":31},
                            "scenario":{"type":"string","enum":["leave","return","replace","tie"]}}),
@@ -291,8 +291,13 @@ COMMANDS = {
                   {"slot":{"type":"integer","minimum":-1,"maximum":31},
                    "match_id":{"type":"integer","minimum":0,"maximum":2147483647},
                    "action":{"type":"string","enum":["ready","cancel","rematch"]}}),
-    "pie_lobby": ("Read replicated lobby phase, capacity, player slots and combat pawn ownership in every PIE world, including spectators.", {}),
-    "pie_hud": ("PIE only. Read the last rendered local-client HUD snapshot per PIE world: player/teammate health and stamina, Boss bar, warning, break state, frame timing and ping.", {}),
+    "pie_login": ("D10-01 login form automation. Targets a PIE client by client index (0 = first client world, sorted by world path) and submits account/password through PlayerController.SubmitLogin. action=login verifies an existing account, register creates it and signs in. Read pie_lobby or pie_hud for the replicated result.",
+                  {"slot":{"type":"integer","minimum":0,"maximum":2},
+                   "action":{"type":"string","enum":["login","register","type_login","type_register"]},
+                   "account":{"type":"string","pattern":r"^[A-Za-z0-9]{3,20}$"},
+                   "password":{"type":"string","pattern":r"^[A-Za-z0-9]{4,32}$"}}),
+    "pie_lobby": ("Read replicated lobby phase, capacity, player slots, login gate, account names and combat pawn ownership in every PIE world, including spectators.", {}),
+    "pie_hud": ("PIE only. Read the last rendered local-client HUD snapshot per PIE world: player/teammate health, stamina and Ember Energy (local_ember_energy, local_max_ember_energy, teammate_ember_energy, teammate_max_ember_energy), both seat skills (E/Q) cooldown and readiness, the R ultimate (local_ultimate_name, local_ultimate_cost, local_ultimate_cooldown, local_ultimate_ready), Ember Ward (local_ember_ward/_seconds, teammate_ember_ward/_seconds), Boss bar, warning, break state, floating hit-feedback fields (hit_feedback_count, hit_feedback_total, hit_feedback_last_amount, hit_feedback_last_kind, hit_feedback_last_age), frame timing and ping.", {}),
     "pie_screenshot": ("PIE only. Request one PNG of each selected client's game viewport render target on its next rendered frame (Canvas HUD included, no editor chrome). Files go under Saved/Screenshots/WindowsEditor/<run>/ (a fresh unique run folder unless run names one; existing files are never removed or overwritten); poll for each returned file.", {}),
     "pie_record": ("PIE only. Start a fixed-length PNG sequence of one client's game viewport render target (HUD included, no editor chrome) under a new Saved/Screenshots/Sequence/<name>/<run>/<name>_0000.png directory. Validates the target client first; existing captures are never removed or overwritten and an explicit run must not exist. Returns the run directory and frame paths; poll for the last file to know it finished.",
                    {"slot":{"type":"integer","minimum":0,"maximum":1},"name":{"type":"string","pattern":r"^[A-Za-z0-9_-]{1,32}$"}}),
@@ -302,7 +307,8 @@ COMMANDS = {
     "pie_respawn": ("Ask PIE players to respawn through AshenRespawn. source=server calls the server controllers; source=client calls each owning client controller through the Server RPC.", {"source":{"type":"string","enum":["server","client"]}}),
     "pie_asc_activate": ("D03 probe: activate the strike ability on each server PlayerState in PIE against the other player's pawn.", {}),
     "pie_asc_health": ("D01-02 probe: set Health on each server PlayerState in PIE to check attribute replication and RepNotify.", {"health":{"type":"number","minimum":0,"maximum":100000}}),
-    "pie_asc_stamina": ("D03 probe: set Stamina on each server PlayerState in PIE and return the resulting combat state.", {"stamina":{"type":"number","minimum":0,"maximum":100000}}),
+    "pie_asc_stamina": ("D03/D12-03 probe: set Stamina on each server PlayerState in PIE (or only the seat given by optional slot) and return the resulting combat state.", {"stamina":{"type":"number","minimum":0,"maximum":100000}}),
+    "pie_asc_energy": ("D12-09 probe: set Ember Energy on each server PlayerState in PIE (or only the seat given by optional slot) and return the resulting combat state.", {"energy":{"type":"number","minimum":0,"maximum":100000}}),
     "pie_asc_damage": ("D03 probe: apply damage to each server PlayerState in PIE through the GameplayEffect pipeline and return the resulting combat state.", {"amount":{"type":"number","minimum":0.1,"maximum":100000}}),
     "pie_asc_temp_state": ("D03 probe: apply temporary Downed/Stunned/Combo tags and a temporary MaxStamina buff to each server PlayerState in PIE.", {}),
     "pie_test_replication": ("Start a clean in-process 2-client + server PIE test using BP_K2RelayProbe. "
@@ -337,6 +343,9 @@ def spec(name):
                      lower=UNIT,upper=UNIT,dead_zone={"type":"string","enum":["axial","radial","unscaled_radial"]})
     if name == "pie_frame_stats":
         props["reset"] = {"type":"boolean", "description":"Clear the rolling sample window before reading."}
+    if name in ("pie_asc_stamina", "pie_asc_energy"):
+        props["slot"] = {"type":"integer", "minimum":0, "maximum":1,
+                         "description":"Set only this seat's server PlayerState instead of every player."}
     if name == "pie_screenshot":
         props["slot"] = {"type":"integer", "minimum":0, "maximum":1,
                          "description":"Capture only the client whose local player has this player slot."}

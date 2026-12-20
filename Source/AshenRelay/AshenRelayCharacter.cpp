@@ -14,6 +14,7 @@
 #include "InputActionValue.h"
 #include "AshenRelay.h"
 #include "AshenRelayPlayerState.h"
+#include "AshenRelayAttributeSet.h"
 #include "AbilitySystemComponent.h"
 #include "AshenRelayGameplayTags.h"
 #include "AshenRelayCombatStatics.h"
@@ -23,6 +24,8 @@
 #include "AshenRelayEnemy.h"
 #include "AshenRelayBoss.h"
 #include "Components/BoxComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "TimerManager.h"
 #include "AbilitySystemGlobals.h"
 #include "Engine/OverlapResult.h"
@@ -30,6 +33,9 @@
 #include "GameFramework/RootMotionSource.h"
 #include "EngineUtils.h"
 #include "InputCoreTypes.h"
+#include "InputKeyEventArgs.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerInput.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimMontage.h"
@@ -49,8 +55,21 @@ AAshenRelayCharacter::AAshenRelayCharacter()
 	static ConstructorHelpers::FObjectFinder<UAnimSequence> Second(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_02"));
 	static ConstructorHelpers::FObjectFinder<UAnimSequence> Third(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
 	static ConstructorHelpers::FObjectFinder<UAnimSequence> Hit(TEXT("/Game/Characters/Mannequins/Anims/Rifle/HitReact/MM_HitReact_Front_Med_01"));
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> SkillNova(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_ChargedAttack"));
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> SkillLance(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_02"));
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> SkillMend(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_ChargedAttack"));
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> SkillFlare(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
 	AttackClips = { First.Object, Second.Object, Third.Object };
 	HitClip = Hit.Object;
+	SkillClips = { SkillNova.Object, SkillLance.Object, SkillMend.Object, SkillFlare.Object, First.Object, Third.Object };
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> SkillFxMesh(TEXT("/Engine/BasicShapes/Cube"));
+	SkillFx = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("SkillFx"));
+	SkillFx->SetupAttachment(GetRootComponent());
+	SkillFx->SetRelativeLocation(FVector(0.f, 0.f, -92.f));
+	SkillFx->SetStaticMesh(SkillFxMesh.Object);
+	SkillFx->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	SkillFx->SetCanEverAffectNavigation(false);
+	SkillFx->SetCastShadow(false);
 	// Set size for collision capsule
 	GetCapsuleComponent()->InitCapsuleSize(42.f, 96.0f);
 		
@@ -241,6 +260,9 @@ void AAshenRelayCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 	Super::SetupPlayerInputComponent(PlayerInputComponent);
 	PlayerInputComponent->BindKey(EKeys::LeftShift, IE_Pressed, this, &AAshenRelayCharacter::RequestDodge);
 	PlayerInputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &AAshenRelayCharacter::RequestBasicAttack);
+	PlayerInputComponent->BindKey(EKeys::E, IE_Pressed, this, &AAshenRelayCharacter::RequestSkill);
+	PlayerInputComponent->BindKey(EKeys::Q, IE_Pressed, this, &AAshenRelayCharacter::RequestSkill2);
+	PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &AAshenRelayCharacter::RequestUltimate);
 	PlayerInputComponent->BindKey(EKeys::MiddleMouseButton, IE_Pressed, this, &AAshenRelayCharacter::ToggleLock);
 	PlayerInputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &AAshenRelayCharacter::CycleLock);
 	// Set up action bindings
@@ -409,6 +431,249 @@ void AAshenRelayCharacter::RequestBasicAttack()
 	}
 }
 
+void AAshenRelayCharacter::RequestSkill()
+{
+	if (IsLocallyControlled())
+	{
+		ServerSkill();
+	}
+}
+
+void AAshenRelayCharacter::ServerSkill_Implementation()
+{
+	if (!CanPerformGroundAction() || GetCharacterMovement()->GetRootMotionSource(DodgeSourceName).IsValid())
+	{
+		return;
+	}
+	auto* State = GetPlayerState<AAshenRelayPlayerState>();
+	if (!State || !State->IsSkillReady())
+	{
+		// Rejected before touching the current combo: cooldown, insufficient stamina or dead.
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][ServerSkill][Rejected] Pawn=%s PlayerId=%d PlayerSlot=%d Stamina=%.1f Cooldown=%.2f Ready=0"),
+			*GetName(), State ? State->GetPlayerId() : INDEX_NONE, State ? State->GetPlayerSlot() : INDEX_NONE,
+			State ? State->GetStaminaValue() : 0.f, State ? State->GetSkillCooldownRemaining() : 0.f);
+		return;
+	}
+	// A committed skill cancels an in-flight melee swing first; the GAS ability then consumes stamina and cooldown.
+	CloseAttackWindow();
+	State->TryActivateSkillForServer();
+}
+
+void AAshenRelayCharacter::RequestSkill2()
+{
+	if (IsLocallyControlled())
+	{
+		ServerSkill2();
+	}
+}
+
+void AAshenRelayCharacter::ServerSkill2_Implementation()
+{
+	if (!CanPerformGroundAction() || GetCharacterMovement()->GetRootMotionSource(DodgeSourceName).IsValid())
+	{
+		return;
+	}
+	auto* State = GetPlayerState<AAshenRelayPlayerState>();
+	if (!State || !State->IsSecondSkillReady())
+	{
+		// Rejected before touching the current combo: cooldown, insufficient stamina or dead.
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][ServerSkill2][Rejected] Pawn=%s PlayerId=%d PlayerSlot=%d Stamina=%.1f Cooldown=%.2f Ready=0"),
+			*GetName(), State ? State->GetPlayerId() : INDEX_NONE, State ? State->GetPlayerSlot() : INDEX_NONE,
+			State ? State->GetStaminaValue() : 0.f, State ? State->GetSecondSkillCooldownRemaining() : 0.f);
+		return;
+	}
+	// A committed skill cancels an in-flight melee swing first; the GAS ability then consumes stamina and cooldown.
+	CloseAttackWindow();
+	State->TryActivateSecondSkillForServer();
+}
+
+void AAshenRelayCharacter::RequestUltimate()
+{
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][RequestUltimate] Pawn=%s World=%s Local=%d NetMode=%d Controller=%s"),
+		*GetName(), *GetPathNameSafe(GetWorld()), IsLocallyControlled() ? 1 : 0, int32(GetNetMode()), *GetNameSafe(Controller));
+	if (IsLocallyControlled())
+	{
+		ServerUltimate();
+	}
+}
+
+void AAshenRelayCharacter::ServerUltimate_Implementation()
+{
+	const bool bCanAct = CanPerformGroundAction();
+	const bool bDodging = GetCharacterMovement()->GetRootMotionSource(DodgeSourceName).IsValid();
+	const auto* LogState = GetPlayerState<AAshenRelayPlayerState>();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][ServerUltimate] Pawn=%s World=%s CanAct=%d Dodging=%d Ready=%d EmberEnergy=%.1f Cooldown=%.2f"),
+		*GetName(), *GetPathNameSafe(GetWorld()), bCanAct ? 1 : 0, bDodging ? 1 : 0,
+		LogState && LogState->IsUltimateReady() ? 1 : 0, LogState ? LogState->GetEmberEnergyValue() : 0.f, LogState ? LogState->GetUltimateCooldownRemaining() : 0.f);
+	if (!bCanAct || bDodging)
+	{
+		return;
+	}
+	auto* State = GetPlayerState<AAshenRelayPlayerState>();
+	if (!State || !State->IsUltimateReady())
+	{
+		// D12-09: rejected before touching the current combo: less than 100 Ember Energy, cooldown or dead.
+		UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][ServerUltimate][Rejected] Pawn=%s PlayerId=%d PlayerSlot=%d EmberEnergy=%.1f Cooldown=%.2f Ready=0"),
+			*GetName(), State ? State->GetPlayerId() : INDEX_NONE, State ? State->GetPlayerSlot() : INDEX_NONE,
+			State ? State->GetEmberEnergyValue() : 0.f, State ? State->GetUltimateCooldownRemaining() : 0.f);
+		return;
+	}
+	CloseAttackWindow();
+	State->TryActivateUltimateForServer();
+}
+
+void AAshenRelayCharacter::MulticastSkill_Implementation(uint8 Kind)
+{
+	// Cosmetic only: authoritative worlds (including a PIE listen-server and a dedicated server) skip the
+	// cue; owning clients and simulated proxies play it once.
+	if (HasAuthority())
+	{
+		return;
+	}
+	PlaySkillCue(Kind);
+}
+
+void AAshenRelayCharacter::PlaySkillCue(uint8 Kind)
+{
+	if (Kind > 5)
+	{
+		return;
+	}
+	++PlayedSkills;
+	if (Kind >= 2 && Kind <= 3)
+	{
+		++PlayedSkill2;
+	}
+	else if (Kind >= 4)
+	{
+		++PlayedUltimates;
+	}
+	BuildSkillFx(Kind);
+	UAnimSequence* Clip = SkillClips.IsValidIndex(Kind) ? SkillClips[Kind].Get() : nullptr;
+	PlayCombatClip(Clip, false);
+}
+
+void AAshenRelayCharacter::BuildSkillFx(uint8 Kind)
+{
+	if (!SkillFx)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	LastSkillFxKind = int32(Kind);
+	SkillFx->ClearInstances();
+	if (Kind == 0)
+	{
+		// Ember Nova: ring matching the 340 cm damage radius.
+		constexpr int32 Count = 48;
+		constexpr float Radius = 340.f;
+		const float Arc = 2.f * PI * Radius / Count;
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(1.0, 0.42, 0.08));
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			const FRotator Rotation(0.f, 360.f * Index / Count, 0.f);
+			SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius, FVector(0.075, Arc * 0.0095, 0.025)));
+		}
+	}
+	else if (Kind == 1)
+	{
+		// Cinder Lance: forward lane matching the 620 cm range and 180 cm width.
+		constexpr int32 Count = 22;
+		constexpr float Range = 620.f;
+		const float Length = Range / Count;
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(0.15, 0.72, 1.0));
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			const FVector Location(Length * (Index + 0.5f), 0.f, 0.f);
+			SkillFx->AddInstance(FTransform(FRotator::ZeroRotator, Location, FVector(Length / 100.f * 0.9f, 0.9f, 0.03)));
+		}
+	}
+	else if (Kind == 2)
+	{
+		// Ember Mend: green/gold ring matching the 520 cm heal radius.
+		constexpr int32 Count = 56;
+		constexpr float Radius = 520.f;
+		const float Arc = 2.f * PI * Radius / Count;
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(0.3, 1.0, 0.45));
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			const FRotator Rotation(0.f, 360.f * Index / Count, 0.f);
+			SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius, FVector(0.075, Arc * 0.0095, 0.025)));
+		}
+	}
+	else if (Kind == 3)
+	{
+		// Cinder Flare: orange forward cone outline matching 520 cm range and +-70 degrees.
+		constexpr float Radius = 520.f;
+		constexpr float HalfAngle = 70.f;
+		constexpr int32 ArcCount = 32;
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(1.0, 0.36, 0.05));
+		for (int32 Index = 0; Index < ArcCount; ++Index)
+		{
+			const float Angle = -HalfAngle + (2.f * HalfAngle) * (Index + 0.5f) / ArcCount;
+			const FRotator Rotation(0.f, Angle, 0.f);
+			const float Arc = 2.f * PI * Radius * (2.f * HalfAngle / 360.f) / ArcCount;
+			SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius, FVector(0.075, Arc * 0.0095, 0.03)));
+		}
+		for (int32 Spoke = 0; Spoke < 5; ++Spoke)
+		{
+			const float Angle = -HalfAngle + (2.f * HalfAngle) * Spoke / 4.f;
+			const FRotator Rotation(0.f, Angle, 0.f);
+			SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius * 0.5f,
+				FVector(Radius / 100.f * 0.95f, 0.08f, 0.03f)));
+		}
+	}
+	else if (Kind == 4)
+	{
+		// D11-02 Ember Requiem: outer green ally radius (700 cm) plus inner amber enemy radius (500 cm).
+		const auto AddRing = [this](float Radius, int32 Count)
+		{
+			const float Arc = 2.f * PI * Radius / Count;
+			for (int32 Index = 0; Index < Count; ++Index)
+			{
+				const FRotator Rotation(0.f, 360.f * Index / Count, 0.f);
+				SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius, FVector(0.075, Arc * 0.0095, 0.03)));
+			}
+		};
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(0.3, 1.0, 0.45));
+		AddRing(700.f, 64);
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(1.0, 0.72, 0.12));
+		AddRing(500.f, 48);
+	}
+	else if (Kind == 5)
+	{
+		// D11-02 Cinder Cataclysm: crimson forward cone outline matching 700 cm range and +-80 degrees.
+		constexpr float Radius = 700.f;
+		constexpr float HalfAngle = 80.f;
+		constexpr int32 ArcCount = 40;
+		SkillFx->SetVectorParameterValueOnMaterials(TEXT("Color"), FVector(1.0, 0.12, 0.04));
+		for (int32 Index = 0; Index < ArcCount; ++Index)
+		{
+			const float Angle = -HalfAngle + (2.f * HalfAngle) * (Index + 0.5f) / ArcCount;
+			const FRotator Rotation(0.f, Angle, 0.f);
+			const float Arc = 2.f * PI * Radius * (2.f * HalfAngle / 360.f) / ArcCount;
+			SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius, FVector(0.075, Arc * 0.0095, 0.035)));
+		}
+		for (int32 Spoke = 0; Spoke < 6; ++Spoke)
+		{
+			const float Angle = -HalfAngle + (2.f * HalfAngle) * Spoke / 5.f;
+			const FRotator Rotation(0.f, Angle, 0.f);
+			SkillFx->AddInstance(FTransform(Rotation, Rotation.Vector() * Radius * 0.5f,
+				FVector(Radius / 100.f * 0.95f, 0.09f, 0.035f)));
+		}
+	}
+	SkillFxUntil = World->GetTimeSeconds() + 0.35;
+}
+
+int32 AAshenRelayCharacter::GetProbeSkillFxInstances() const
+{
+	return SkillFx ? SkillFx->GetInstanceCount() : 0;
+}
+
 void AAshenRelayCharacter::ServerBasicAttack_Implementation()
 {
 	const double Now = GetWorld()->GetTimeSeconds();
@@ -560,9 +825,15 @@ void AAshenRelayCharacter::UpdateAttackWindow()
 		{
 			Damage *= Enemy->GetIncomingDamageMultiplier();
 		}
-		const bool bDamaged = UAshenRelayCombatStatics::ApplyDamage(Source, Victim, Damage);
-		UE_LOG(LogAshenRelay, Log, TEXT("BasicAttack Pawn=%s Swing=%u Target=%s Elapsed=%.3f Damaged=%d"),
-			*GetName(), SwingId, *GetNameSafe(Target), Elapsed, bDamaged ? 1 : 0);
+		const bool bDamaged = UAshenRelayCombatStatics::ApplyDamage(Source, Victim, Damage, EAshenRelayHitFeedbackKind::PlayerBasic);
+		// D12-09: a landed basic attack charges Ember Energy (skills and Ember Echo charge in their own paths).
+		if (bDamaged)
+		{
+			UAshenRelayCombatStatics::AddEmberEnergy(Source, 10.f);
+		}
+		UE_LOG(LogAshenRelay, Log, TEXT("BasicAttack Pawn=%s Swing=%u Target=%s Elapsed=%.3f Damaged=%d EmberEnergy=%.1f"),
+			*GetName(), SwingId, *GetNameSafe(Target), Elapsed, bDamaged ? 1 : 0,
+			UAshenRelayCombatStatics::GetAttributeSet(Source) ? UAshenRelayCombatStatics::GetAttributeSet(Source)->GetEmberEnergy() : 0.f);
 		if (SwingStart < 0.0 || !CanPerformGroundAction())
 		{
 			CloseAttackWindow();
@@ -728,6 +999,33 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 	{
 		return false;
 	}
+	if (Action == TEXT("key_e") || Action == TEXT("key_q") || Action == TEXT("key_r"))
+	{
+		// D12-08/D12-09: drive the real key binding (SetupPlayerInputComponent BindKey) through the
+		// player controller input stack instead of calling RequestSkill/RequestUltimate directly.
+		APlayerController* PC = Cast<APlayerController>(Controller);
+		if (!PC || !PC->PlayerInput) return false;
+		const FKey Key = Action == TEXT("key_e") ? EKeys::E : (Action == TEXT("key_q") ? EKeys::Q : EKeys::R);
+		TWeakObjectPtr<APlayerController> WeakPC(PC);
+		GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, WeakPC, Key]()
+		{
+			APlayerController* PressPC = WeakPC.Get();
+			if (!PressPC || !PressPC->PlayerInput) return;
+			UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayCharacter][PieKey] Pawn=%s Key=%s Event=Pressed"),
+				*GetNameSafe(this), *Key.GetFName().ToString());
+			PressPC->InputKey(FInputKeyEventArgs::CreateSimulated(Key, IE_Pressed, 1.f));
+			FTimerHandle ReleaseHandle;
+			GetWorldTimerManager().SetTimer(ReleaseHandle, FTimerDelegate::CreateWeakLambda(this, [WeakPC, Key]()
+			{
+				APlayerController* ReleasePC = WeakPC.Get();
+				if (ReleasePC && ReleasePC->PlayerInput)
+				{
+					ReleasePC->InputKey(FInputKeyEventArgs::CreateSimulated(Key, IE_Released, 0.f));
+				}
+			}), 0.1f, false);
+		}));
+		return true;
+	}
 	// Run outside the editor Python execution guard so RPCs reach the server.
 	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, Action]()
 	{
@@ -739,6 +1037,9 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 		else if (Action == TEXT("lock")) ToggleLock();
 		else if (Action == TEXT("cycle")) CycleLock();
 		else if (Action == TEXT("attack")) RequestBasicAttack();
+		else if (Action == TEXT("skill")) RequestSkill();
+		else if (Action == TEXT("skill2")) RequestSkill2();
+		else if (Action == TEXT("ultimate")) RequestUltimate();
 		else if (Action == TEXT("combo") || Action == TEXT("cancel"))
 		{
 			RequestBasicAttack();
@@ -759,15 +1060,40 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 void AAshenRelayCharacter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (SkillFxUntil >= 0.0 && GetWorld()->GetTimeSeconds() >= SkillFxUntil)
+	{
+		if (SkillFx)
+		{
+			SkillFx->ClearInstances();
+		}
+		SkillFxUntil = -1.0;
+	}
 #if WITH_EDITOR
 	if (IsLocallyControlled() && GetWorld()->GetTimeSeconds() < ProbeApproachUntil)
 	{
+		AAshenRelayBoss* Boss = nullptr;
 		for (TActorIterator<AAshenRelayBoss> It(GetWorld()); It; ++It)
 		{
-			const FVector Offset = It->GetActorLocation() - GetActorLocation();
+			Boss = *It;
+			break;
+		}
+		if (Boss)
+		{
+			const FVector Offset = Boss->GetActorLocation() - GetActorLocation();
 			if (Offset.Size2D() > 145.f) AddMovementInput(Offset.GetSafeNormal2D());
 			else ProbeApproachUntil = 0;
-			break;
+		}
+		else
+		{
+			// D12-08: without a Boss, approach stops at Ember Nova range (300 cm) so the caster stays clear of the enemy and its target.
+			for (TActorIterator<AAshenRelayEnemy> It(GetWorld()); It; ++It)
+			{
+				if (!(It->GetEnemyHealth() > 0.f)) continue;
+				const FVector Offset = It->GetActorLocation() - GetActorLocation();
+				if (Offset.Size2D() > 300.f) AddMovementInput(Offset.GetSafeNormal2D());
+				else ProbeApproachUntil = 0;
+				break;
+			}
 		}
 	}
 	if (IsLocallyControlled() && GetWorld()->GetTimeSeconds() < ProbeMoveUntil)

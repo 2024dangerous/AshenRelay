@@ -1,6 +1,7 @@
 """Host-side checks. Keep polling and filesystem scans off Unreal's game thread."""
 from collections import Counter
 from pathlib import Path
+import json
 import math
 import time
 import uuid
@@ -881,9 +882,9 @@ def test_round_edges(editor_call):
         wait("spectator", "IN_COMBAT", 1, lambda r: any(
             p["slot"] == -1 and not p["character"] for p in r["players"]))
         wait("timeout", "DEFEAT", 1, lambda r: r["result"] == "DEFEAT" and not r["special"]
-             and not r["seats"][0]["away"], timeout=14)
+             and not r["seats"][0]["away"], timeout=21)
         samples["timeout_seconds"] = time.monotonic() - start_time
-        if samples["timeout_seconds"] < 9.8:
+        if samples["timeout_seconds"] < 14.8:
             issues.append("Grace ended too early")
     except Exception as exc:
         issues.append(str(exc))
@@ -901,6 +902,1778 @@ def test_round_edges(editor_call):
         if any(editor_call("dirty_packages", {}).values()):
             issues.append("Dirty packages after PIE")
     return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored["map"]}
+
+
+def test_login(editor_call):
+    """D10-01: default login gate, salted account store, seat assignment, duplicate login and account-based seat restore."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+    suffix = time.strftime("%H%M%S") + f"{int(time.time() * 1000) % 1000:03d}"
+    account_a, account_b, password = "pa" + suffix, "pb" + suffix, "Relay12345"
+
+    def rows_now():
+        worlds = editor_call("pie_lobby", {})
+        return worlds, list(worlds.values())
+
+    def common(rows):
+        if len(rows) != 3 or sum(r["server"] for r in rows) != 1:
+            return False
+        base = rows[0]
+        signature = [(p["id"], p["slot"], bool(p["character"]), p["account"], p["logged_in"]) for p in base["players"]]
+        return all(r["match_id"] == base["match_id"] and r["phase"] == base["phase"]
+                   and r["combatants"] == base["combatants"] and r["login_required"] == base["login_required"]
+                   and r["seats"] == base["seats"]
+                   and [(p["id"], p["slot"], bool(p["character"]), p["account"], p["logged_in"])
+                        for p in r["players"]] == signature for r in rows)
+
+    def wait_lobby(label, predicate, timeout=8):
+        deadline = time.monotonic() + timeout
+        while True:
+            worlds, rows = rows_now()
+            if common(rows) and predicate(rows[0], rows):
+                samples[label] = worlds
+                return rows[0]
+            if time.monotonic() >= deadline:
+                samples[label + "_timeout"] = worlds
+                raise RuntimeError(label + ": lobby state did not converge on all worlds")
+            time.sleep(0.12)
+
+    def wait_hud(label, predicate, timeout=6):
+        deadline = time.monotonic() + timeout
+        while True:
+            huds = editor_call("pie_hud", {})
+            rows = [row for group in huds.values() for row in group]
+            if len(rows) == 2 and predicate(rows):
+                samples[label] = rows
+                return rows
+            if time.monotonic() >= deadline:
+                samples[label + "_timeout"] = rows
+                raise RuntimeError(label + ": HUD snapshot did not converge")
+            time.sleep(0.12)
+
+    def login(slot, action, account, pwd):
+        editor_call("pie_login", {"slot": slot, "action": action, "account": account, "password": pwd})
+
+    def player_of(row, account):
+        return next((p for p in row["players"] if p["account"] == account), None)
+
+    editor_call("play", "")
+    try:
+        deadline = time.monotonic() + 35
+        worlds = {}
+        while time.monotonic() < deadline:
+            try:
+                worlds, rows = rows_now()
+            except RuntimeError:
+                # During PIE startup a transient /Temp world can exist before the three relay worlds load.
+                time.sleep(0.2)
+                continue
+            if len(rows) == 3 and sum(r["server"] for r in rows) == 1 and all(r["login_required"] for r in rows) \
+                    and all(len(r["players"]) == 2 for r in rows):
+                break
+            time.sleep(0.2)
+        else:
+            samples["start_timeout"] = worlds
+            raise RuntimeError("PIE three worlds with default login gate did not start")
+        if not common(rows):
+            raise RuntimeError("Initial worlds disagree")
+        start = rows[0]
+        if start["phase"] != "WAITING_FOR_PLAYERS" or start["combatants"] != 0:
+            issues.append(f"unsigned lobby should wait with 0 combatants: {start['phase']} {start['combatants']}")
+        if any(p["slot"] != -1 or p["character"] or p["logged_in"] or p["account"] for p in start["players"]):
+            issues.append(f"unsigned players should be unseated spectators: {start['players']}")
+        samples["initial"] = worlds
+        wait_hud("initial_hud", lambda hs: all(h["login_required"] and h["login_ui_active"]
+                                               and not h["local_logged_in"] for h in hs))
+        shots = editor_call("pie_screenshot", {})
+        samples["login_screenshot"] = shots
+        # 截图在下一渲染帧异步落盘，注册返回后文件可能尚未写出，需轮询等待。
+        def shot_written(path, timeout=4.0):
+            path = Path(path)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if path.exists() and path.stat().st_size > 0:
+                    return True
+                time.sleep(0.05)
+            return False
+        if len(shots) != 2 or any(not shot_written(s["file"]) for s in shots):
+            issues.append("login screenshot not produced")
+
+        login(0, "type_register", account_a, password)
+        row = wait_lobby("register_a", lambda r, rs: player_of(r, account_a) is not None
+                         and player_of(r, account_a)["slot"] == 0 and player_of(r, account_a)["logged_in"]
+                         and bool(player_of(r, account_a)["character"]) and r["combatants"] == 1
+                         and r["phase"] == "WAITING_FOR_PLAYERS")
+        id_a = player_of(row, account_a)["id"]
+        wait_hud("hud_a", lambda hs: any(h["local_account"] == account_a and h["local_logged_in"]
+                                         and not h["login_ui_active"] and h["local_slot"] == 0 for h in hs)
+                 and sum(bool(h["local_logged_in"]) for h in hs) == 1)
+
+        store = Path(__file__).resolve().parents[2] / "Saved/AshenRelay/Accounts.json"
+        if not store.exists():
+            issues.append("account store file missing")
+        else:
+            text = store.read_text(encoding="utf-8")
+            entry = next((a for a in json.loads(text).get("accounts", []) if a.get("name") == account_a), None)
+            samples["store_entry"] = entry
+            if not entry or not entry.get("salt") or not entry.get("hash") or entry.get("hash") == password or password in text:
+                issues.append("account store must keep a salted hash and no plaintext password")
+
+        login(1, "register", account_a, password)
+        wait_hud("hud_duplicate_register", lambda hs: any(h["login_code"] == 4 and not h["local_logged_in"] for h in hs))
+        wait_lobby("after_duplicate_register", lambda r, rs: r["combatants"] == 1
+                   and player_of(r, account_a)["slot"] == 0)
+        login(1, "login", account_a, "Wrong999")
+        wait_hud("hud_bad_credentials", lambda hs: any(h["login_code"] == 5 and not h["local_logged_in"]
+                                                       and h["login_status"] for h in hs))
+        wait_lobby("after_bad_credentials", lambda r, rs: r["combatants"] == 1
+                   and all(p["slot"] != 1 for p in r["players"]))
+
+        login(1, "register", account_b, password)
+        row = wait_lobby("register_b", lambda r, rs: player_of(r, account_b) is not None
+                         and player_of(r, account_b)["slot"] == 1 and player_of(r, account_b)["logged_in"]
+                         and bool(player_of(r, account_b)["character"]) and r["combatants"] == 2
+                         and r["phase"] == "PREPARING")
+        id_b = player_of(row, account_b)["id"]
+        wait_hud("hud_b", lambda hs: all(h["local_logged_in"] and not h["login_ui_active"] for h in hs)
+                 and sorted(h["local_account"] for h in hs) == sorted([account_a, account_b]))
+
+        login(1, "login", account_a, password)
+        wait_hud("hud_duplicate_active", lambda hs: any(h["local_slot"] == 1 and h["login_code"] == 6 for h in hs))
+        row = wait_lobby("after_duplicate_active", lambda r, rs: player_of(r, account_a)["slot"] == 0
+                         and player_of(r, account_b)["slot"] == 1 and r["combatants"] == 2)
+
+        match_id = row["match_id"]
+        editor_call("pie_round", {"slot": 0, "action": "ready", "match_id": match_id})
+        editor_call("pie_round", {"slot": 1, "action": "ready", "match_id": match_id})
+        wait_lobby("countdown", lambda r, rs: r["phase"] == "COUNTDOWN", timeout=10)
+        wait_lobby("combat", lambda r, rs: r["phase"] == "IN_COMBAT", timeout=8)
+        editor_call("pie_round_fixture", {"slot": 1, "scenario": "leave"})
+        wait_lobby("seat_reserved", lambda r, rs: r["seats"][1]["away"] > 0 and r["combatants"] == 1, timeout=5)
+        editor_call("pie_round_fixture", {"slot": 1, "scenario": "replace"})
+        wait_lobby("fresh_identity", lambda r, rs: any(p["slot"] == -1 and not p["character"]
+                                                       and not p["logged_in"] and p["id"] != id_b for p in r["players"]), timeout=5)
+        login(1, "login", account_b, password)
+        restored = wait_lobby("account_restore", lambda r, rs: player_of(r, account_b) is not None
+                              and player_of(r, account_b)["slot"] == 1 and bool(player_of(r, account_b)["character"])
+                              and r["combatants"] == 2 and r["seats"][1]["away"] == 0 and r["phase"] == "IN_COMBAT"
+                              and all(p["slot"] >= 0 for p in r["players"]), timeout=8)
+        if player_of(restored, account_b)["id"] != id_b or player_of(restored, account_a)["id"] != id_a:
+            issues.append("account restore did not preserve the original PlayerState identity")
+        wait_hud("hud_restored", lambda hs: any(h["local_slot"] == 1 and h["local_account"] == account_b
+                                                and h["local_logged_in"] and not h["login_ui_active"] for h in hs))
+    except Exception as exc:
+        issues.append(str(exc))
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        restored_status = editor_call("status", "")
+        while time.monotonic() < deadline:
+            restored_status = editor_call("status", "")
+            if not restored_status["playing"] and restored_status["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples,
+            "accounts": [account_a, account_b], "restored_map": restored_status["map"]}
+
+
+def _skill_pie_start(editor_call, samples):
+    """Start the two-client PIE session and seat both clients: auto register/login under the default gate, or use the -AshenNoLogin seats."""
+    editor_call("play", "")
+    deadline = time.monotonic() + 35
+    rows = []
+    worlds = {}
+    while time.monotonic() < deadline:
+        try:
+            worlds = editor_call("pie_lobby", {})
+        except RuntimeError:
+            # During PIE startup a transient /Temp world can exist before the three relay worlds load.
+            time.sleep(0.2)
+            continue
+        rows = list(worlds.values())
+        if len(rows) == 3 and sum(r["server"] for r in rows) == 1 and all(len(r["players"]) == 2 for r in rows):
+            def lobby_signature(r):
+                return (r["match_id"], r["phase"], r["combatants"], r["login_required"],
+                        [(p["id"], p["slot"], bool(p["character"]), p["account"], p["logged_in"]) for p in r["players"]])
+            if all(lobby_signature(r) == lobby_signature(rows[0]) for r in rows):
+                break
+        time.sleep(0.2)
+    else:
+        samples["skill_start_timeout"] = worlds
+        raise RuntimeError("PIE three worlds did not start consistently")
+    accounts = {}
+    if rows[0]["login_required"]:
+        suffix = time.strftime("%H%M%S") + f"{int(time.time() * 1000) % 1000:03d}"
+        accounts = {"account_a": "sa" + suffix, "account_b": "sb" + suffix, "password": "Relay12345"}
+        for slot, key in ((0, "account_a"), (1, "account_b")):
+            editor_call("pie_login", {"slot": slot, "action": "register",
+                                      "account": accounts[key], "password": accounts["password"]})
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        worlds = editor_call("pie_lobby", {})
+        rows = list(worlds.values())
+        if (len(rows) == 3 and sum(r["server"] for r in rows) == 1
+                and all(r["phase"] == "PREPARING" and r["combatants"] == 2
+                        and all(p["slot"] in (0, 1) and bool(p["character"])
+                                and (p["logged_in"] or not r["login_required"]) for p in r["players"])
+                        for r in rows)):
+            break
+        time.sleep(0.15)
+    else:
+        samples["skill_seat_timeout"] = worlds
+        raise RuntimeError("PIE clients did not reach PREPARING with two seated characters")
+    samples["lobby_login_required"] = bool(rows[0]["login_required"])
+    if accounts:
+        samples["accounts"] = accounts
+    deadline = time.monotonic() + 30
+    while not network_report(editor_call("pie_snapshot", {}))["passed"]:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Three-world PIE baseline unavailable")
+        time.sleep(0.25)
+
+
+def _run_skill_main(editor_call, initial):
+    """D12-01..D12-07: both seat skill sets via GAS: HUD, cost/cooldown, co-op break, Ember Mark resonance, Ember Echo team stamina refund, rejections, restoration, second (Q) skills Ember Mend / Cinder Flare, Cinder Flare resonance with a fresh Ember Mark (x1.5, consumes mark, triggers Ember Echo), and Ember Mend's Ember Ward (4 s -30% incoming damage, expiring back to full damage) with replicated state and HUD feedback (Ward remaining on local and teammate panels)."""
+    samples, issues = {}, []
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def players_of(group):
+        return {p["slot"]: p for p in group if "slot" in p}
+
+    def boss_of(group):
+        found = [p for p in group if p.get("radius") is not None]
+        return found[0] if len(found) == 1 else None
+
+    def wait_rows(label, predicate, timeout=6.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3:
+                for group in data.values():
+                    boss, players = boss_of(group), players_of(group)
+                    if boss is None or set(players) != {0, 1} or not predicate(boss, players):
+                        break
+                else:
+                    return data
+            time.sleep(0.15)
+        return None
+
+    def wait_hud(label, predicate, timeout=6.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = editor_call("pie_hud", {})
+            samples[label] = data
+            flat = [row for group in data.values() for row in group]
+            if len(flat) == 2 and {row["local_slot"] for row in flat} == {0, 1}:
+                by_slot = {row["local_slot"]: row for row in flat}
+                if predicate(by_slot):
+                    return by_slot
+            time.sleep(0.15)
+        return None
+
+    def cue_ok(p, slot, client_value):
+        # Server world skips the cosmetic cue; both client worlds (owning + simulated proxy) must play it once.
+        return p[slot].get("skills") == (0 if p[slot]["server"] else client_value)
+
+    def cue2_ok(p, slot, client_value):
+        # D12-03 second-skill cue counters follow the same server/client split as the first skill.
+        return p[slot].get("skills2") == (0 if p[slot]["server"] else client_value)
+
+    def probe_health_ok(amount, expected, attempts=6):
+        # Heal both server players to 100, apply `amount` through the damage pipeline, and succeed when both
+        # land on `expected`. Retries tolerate the Boss's discrete Quake/Cleave damage hitting in the same window.
+        for _ in range(attempts):
+            editor_call("pie_asc_health", {"health": 100})
+            result = editor_call("pie_asc_damage", {"amount": amount})
+            if isinstance(result, list) and len(result) == 2 and all(abs(e.get("health", 0) - expected) < 0.5 for e in result):
+                return True
+        return False
+
+    try:
+        _skill_pie_start(editor_call, samples)
+        action("boss", 0)
+        opening = wait_rows("opening", lambda b, p: b["action"] == "Quake" and b["radius"] == 300 and b["seconds"] > 0
+                            and b["focus"] == 0 and b["hp"] == 240 and b["break_progress"] == 0
+                            and b["break_count"] == 0 and not b["broken"] and b["break_interrupted"] == 0
+                            and b["ember_mark"] is False and b["ember_mark_seconds"] == 0
+                            and b["landed"] == 0 and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                            and p[0]["stamina"] == 100 and p[1]["stamina"] == 100, timeout=5)
+        if opening is None:
+            issues.append("opening: Boss Quake warning did not start consistently on all three worlds")
+        else:
+            hud = wait_hud("hud_ready", lambda hs: hs[0]["local_skill_name"] == "Ember Nova"
+                           and hs[1]["local_skill_name"] == "Cinder Lance"
+                           and hs[0]["local_skill_cost"] == 30 and hs[1]["local_skill_cost"] == 25
+                           and all(h["local_skill_cooldown"] == 0 and h["local_skill_ready"] for h in hs.values())
+                           and hs[0]["local_skill2_name"] == "Ember Mend" and hs[1]["local_skill2_name"] == "Cinder Flare"
+                           and hs[0]["local_skill2_cost"] == 20 and hs[1]["local_skill2_cost"] == 15
+                           and all(h["local_skill2_cooldown"] == 0 and h["local_skill2_ready"] for h in hs.values())
+                           and hs[0]["boss_ember_marked"] is False and hs[0]["boss_ember_mark_seconds"] == 0)
+            if hud is None:
+                issues.append("hud_ready: local seat skill/second-skill name/cost/ready not shown on both clients")
+
+            # Ember Nova (slot 0): close-range AoE, 30 stamina, 5 s cooldown, 30 damage -> progress 1/2,
+            # and marks the surviving Boss with a 6 s Ember Mark.
+            action("skill", 0)
+            nova = wait_rows("nova_hit", lambda b, p: b["action"] == "Quake" and b["hp"] == 210
+                             and b["break_progress"] == 1 and b["break_count"] == 0 and not b["broken"]
+                             and b["ember_mark"] is True and 2.0 < b["ember_mark_seconds"] <= 6.01
+                             and b["landed"] == 0 and p[0]["stamina"] == 70 and p[1]["stamina"] == 100
+                             and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                             and cue_ok(p, 0, 1) and cue_ok(p, 1, 0), timeout=3)
+            if nova is None:
+                issues.append("nova_hit: Ember Nova did not deal 30, spend 30 stamina, apply Ember Mark, replicate its cue and advance break to 1/2")
+            else:
+                hud = wait_hud("hud_nova", lambda hs: hs[0]["local_skill_cooldown"] > 0.5
+                               and not hs[0]["local_skill_ready"] and abs(hs[0]["local_stamina"] - 70) < 0.1
+                               and hs[1]["local_skill_cooldown"] == 0 and hs[1]["local_skill_ready"]
+                               and abs(hs[1]["local_stamina"] - 100) < 0.1
+                               and hs[0]["boss_ember_marked"] is True and hs[0]["boss_ember_mark_seconds"] > 0)
+                if hud is None:
+                    issues.append("hud_nova: local cooldown/stamina/ready did not update for slot 0 only or Ember Mark was not shown")
+
+            # Cinder Lance (slot 1): forward lane, 25 stamina, 4 s cooldown; Ember Mark resonance deals 60
+            # instead of 40 and consumes the mark while completing the co-op break (240 - 30 - 60 = 150).
+            # D12-04 Ember Echo: consuming the mark restores 10 stamina to both living seated players
+            # (slot 0 70 -> 80, slot 1 100 - 25 -> 75 + 10 = 85).
+            action("skill", 1)
+            broken = wait_rows("broken", lambda b, p: b["action"] == "Broken" and b["broken"] and b["radius"] == 0
+                               and b["segments"] == 0 and b["broken_seconds"] > 0 and b["hp"] == 150
+                               and b["ember_mark"] is False and b["ember_mark_seconds"] == 0
+                               and b["landed"] == 0 and b["break_progress"] == 0 and b["break_count"] == 1
+                               and b["break_interrupted"] == 0 and p[0]["stamina"] == 80 and p[1]["stamina"] == 85
+                               and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                               and cue_ok(p, 0, 1) and cue_ok(p, 1, 1), timeout=3)
+            if broken is None:
+                issues.append("broken: Cinder Lance did not deal 60 with Ember Mark resonance, consume the mark, trigger Ember Echo (+10 stamina to both seats), spend 25 stamina, replicate its cue or complete the co-op break")
+            else:
+                hud = wait_hud("hud_broken", lambda hs: hs[0]["local_skill_cooldown"] > 0.5
+                               and hs[1]["local_skill_cooldown"] > 0.5
+                               and not hs[0]["local_skill_ready"] and not hs[1]["local_skill_ready"]
+                               and abs(hs[0]["local_stamina"] - 80) < 0.1 and abs(hs[1]["local_stamina"] - 85) < 0.1
+                               and hs[0]["boss_ember_marked"] is False and hs[0]["boss_ember_mark_seconds"] == 0)
+                if hud is None:
+                    issues.append("hud_broken: both seat cooldowns were not shown to their owning clients, Ember Echo stamina was not shown, or Ember Mark was not cleared")
+
+            # Cooldown rejection: recasting Nova during its cooldown consumes nothing and deals no damage/cue.
+            action("skill", 0)
+            time.sleep(0.45)
+            recast = action("read", 0)
+            samples["after_cooldown_reject"] = recast
+            for group in recast.values():
+                boss, players = boss_of(group), players_of(group)
+                if (boss is None or set(players) != {0, 1} or boss["hp"] != 150 or boss["break_count"] != 1
+                        or players[0]["stamina"] != 80 or not cue_ok(players, 0, 1)):
+                    issues.append("after_cooldown_reject: recast during cooldown changed state or sent a cue")
+                    break
+
+            # Wait for Nova's 5 s cooldown to expire, then drain stamina to 10: cast must be rejected without side effects.
+            deadline = time.monotonic() + 7.5
+            while time.monotonic() < deadline:
+                flat = [row for group in editor_call("pie_hud", {}).values() for row in group]
+                local0 = next((row for row in flat if row.get("local_slot") == 0), None)
+                if local0 is not None and local0["local_skill_cooldown"] == 0:
+                    break
+                time.sleep(0.15)
+            else:
+                issues.append("cooldown_expiry: slot 0 skill cooldown did not expire within 7.5 s")
+            editor_call("pie_asc_stamina", {"stamina": 10})
+            low = wait_rows("low_stamina", lambda b, p: p[0]["stamina"] == 10 and p[1]["stamina"] == 10, timeout=3)
+            if low is None:
+                issues.append("low_stamina: server stamina setup did not replicate to all worlds")
+            action("skill", 0)
+            time.sleep(0.45)
+            rejected = action("read", 0)
+            samples["after_low_stamina_reject"] = rejected
+            for group in rejected.values():
+                boss, players = boss_of(group), players_of(group)
+                if (boss is None or set(players) != {0, 1} or boss["hp"] != 150 or players[0]["stamina"] != 10
+                        or not cue_ok(players, 0, 1)):
+                    issues.append("after_low_stamina_reject: cast without enough stamina changed state or sent a cue")
+                    break
+            hud = wait_hud("hud_low_stamina", lambda hs: hs[0]["local_skill_name"] == "Ember Nova"
+                           and hs[0]["local_skill_cooldown"] == 0 and not hs[0]["local_skill_ready"]
+                           and hs[0]["local_stamina"] == 10 and hs[0]["local_skill_cost"] == 30)
+            if hud is None:
+                issues.append("hud_low_stamina: HUD did not show the equipped skill as not ready at 10 stamina")
+
+            # The resonance hit consumed the mark: restore stamina and verify an unmarked Cinder Lance
+            # (its 4 s cooldown has already elapsed) deals its base 40 damage (150 - 40 = 110) and triggers
+            # no Ember Echo (slot 1 stays at 100 - 25 = 75, slot 0 stays at 100).
+            editor_call("pie_asc_stamina", {"stamina": 100})
+            restored = wait_rows("stamina_restored", lambda b, p: p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                                 and b["ember_mark"] is False, timeout=3)
+            if restored is None:
+                issues.append("stamina_restored: stamina reset to 100 did not replicate to all worlds")
+            action("skill", 1)
+            base_lance = wait_rows("unmarked_lance", lambda b, p: b["hp"] == 110 and b["ember_mark"] is False
+                                   and b["ember_mark_seconds"] == 0 and p[0]["stamina"] == 100 and p[1]["stamina"] == 75
+                                   and cue_ok(p, 0, 1) and cue_ok(p, 1, 2), timeout=3)
+            if base_lance is None:
+                issues.append("unmarked_lance: Cinder Lance without Ember Mark did not deal base 40 or cue counts mismatched")
+
+            # D12-03 second skills (Q): slot 0 Ember Mend restores 30 stamina to self and the living teammate
+            # within 520 cm for a 20 stamina cost and 8 s cooldown; slot 1 Cinder Flare deals 20 in a forward
+            # 520 cm / +-70 degree cone for 15 stamina and a 6 s cooldown.
+            editor_call("pie_asc_health", {"health": 100})
+            editor_call("pie_asc_stamina", {"stamina": 40, "slot": 0})
+            editor_call("pie_asc_stamina", {"stamina": 30, "slot": 1})
+            mend_setup = wait_rows("mend_setup", lambda b, p: b["hp"] == 110 and p[0]["stamina"] == 40
+                                   and p[1]["stamina"] == 30, timeout=3)
+            if mend_setup is None:
+                issues.append("mend_setup: per-seat stamina setup (40/30) did not replicate")
+            hud = wait_hud("hud_mend_ready", lambda hs: hs[0]["local_skill2_name"] == "Ember Mend"
+                           and hs[0]["local_skill2_cost"] == 20 and hs[0]["local_skill2_cooldown"] == 0
+                           and hs[0]["local_skill2_ready"] and abs(hs[0]["local_stamina"] - 40) < 0.1
+                           and hs[1]["local_skill2_name"] == "Cinder Flare" and hs[1]["local_skill2_cost"] == 15
+                           and hs[1]["local_skill2_cooldown"] == 0 and hs[1]["local_skill2_ready"]
+                           and abs(hs[1]["local_stamina"] - 30) < 0.1)
+            if hud is None:
+                issues.append("hud_mend_ready: second-skill name/cost/cooldown/readiness not shown for both seats")
+            action("skill2", 0)
+            mend = wait_rows("ember_mend", lambda b, p: b["hp"] == 110 and p[0]["stamina"] == 50
+                             and p[1]["stamina"] == 60 and cue2_ok(p, 0, 1) and cue2_ok(p, 1, 0), timeout=3)
+            if mend is None:
+                issues.append("ember_mend: Ember Mend did not spend 20 and restore 30 stamina to self (40->50) and teammate (30->60) or cue counts mismatched")
+            else:
+                hud = wait_hud("hud_mend", lambda hs: hs[0]["local_skill2_cooldown"] > 0.5
+                               and not hs[0]["local_skill2_ready"] and abs(hs[0]["local_stamina"] - 50) < 0.1
+                               and hs[1]["local_skill2_cooldown"] == 0 and hs[1]["local_skill2_ready"]
+                               and abs(hs[1]["local_stamina"] - 60) < 0.1)
+                if hud is None:
+                    issues.append("hud_mend: Ember Mend cooldown/stamina/readiness did not update correctly")
+
+            # Ember Mend cooldown rejection: recasting during its 8 s cooldown consumes nothing and sends no cue.
+            action("skill2", 0)
+            time.sleep(0.45)
+            rejected = action("read", 0)
+            samples["after_mend_cooldown_reject"] = rejected
+            for group in rejected.values():
+                boss, players = boss_of(group), players_of(group)
+                if (boss is None or set(players) != {0, 1} or boss["hp"] != 110
+                        or players[0]["stamina"] != 50 or players[1]["stamina"] != 60
+                        or not cue2_ok(players, 0, 1) or not cue2_ok(players, 1, 0)):
+                    issues.append("after_mend_cooldown_reject: Ember Mend recast during cooldown changed state or sent a cue")
+                    break
+
+            # Cinder Flare (slot 1): forward cone, 20 damage to the non-Broken, unmarked Boss (110 -> 90),
+            # 15 stamina, 6 s cooldown; without Ember Mark no 1.5x resonance or Ember Echo applies
+            # (D12-05 adds the marked resonance case at the end).
+            editor_call("pie_asc_health", {"health": 100})
+            editor_call("pie_asc_stamina", {"stamina": 100, "slot": 1})
+            flare_setup = wait_rows("flare_setup", lambda b, p: b["hp"] == 110 and b["action"] != "Broken"
+                                    and p[0]["stamina"] == 50 and p[1]["stamina"] == 100, timeout=3)
+            if flare_setup is None:
+                issues.append("flare_setup: slot 1 stamina 100 did not replicate or Boss was not ready")
+            action("skill2", 1)
+            flare = wait_rows("cinder_flare", lambda b, p: b["hp"] == 90 and b["action"] != "Broken"
+                              and p[0]["stamina"] == 50 and p[1]["stamina"] == 85
+                              and cue2_ok(p, 0, 1) and cue2_ok(p, 1, 1), timeout=3)
+            if flare is None:
+                issues.append("cinder_flare: Cinder Flare did not deal 20 (Boss 110->90), spend 15 stamina or replicate its cue")
+            else:
+                hud = wait_hud("hud_flare", lambda hs: hs[1]["local_skill2_cooldown"] > 0.5
+                               and not hs[1]["local_skill2_ready"] and abs(hs[1]["local_stamina"] - 85) < 0.1
+                               and abs(hs[0]["local_stamina"] - 50) < 0.1)
+                if hud is None:
+                    issues.append("hud_flare: Cinder Flare cooldown/stamina/readiness did not update for slot 1")
+
+            # Cinder Flare cooldown rejection: recasting during its 6 s cooldown has no side effects.
+            action("skill2", 1)
+            time.sleep(0.45)
+            rejected = action("read", 0)
+            samples["after_flare_cooldown_reject"] = rejected
+            for group in rejected.values():
+                boss, players = boss_of(group), players_of(group)
+                if (boss is None or set(players) != {0, 1} or boss["hp"] != 90
+                        or players[0]["stamina"] != 50 or players[1]["stamina"] != 85
+                        or not cue2_ok(players, 0, 1) or not cue2_ok(players, 1, 1)):
+                    issues.append("after_flare_cooldown_reject: Cinder Flare recast during cooldown changed state or sent a cue")
+                    break
+
+            # Wait for Cinder Flare's 6 s cooldown then drain slot 1 to 10 stamina: the cast must be rejected
+            # (no damage, no cost, no cue) and the HUD must show it as not ready.
+            deadline = time.monotonic() + 8.0
+            last_heal = 0.0
+            while time.monotonic() < deadline:
+                flat = [row for group in editor_call("pie_hud", {}).values() for row in group]
+                if any(row.get("local_health", 100) < 100 for row in flat) and time.monotonic() - last_heal > 0.8:
+                    editor_call("pie_asc_health", {"health": 100})
+                    last_heal = time.monotonic()
+                local1 = next((row for row in flat if row.get("local_slot") == 1), None)
+                if local1 is not None and local1["local_skill2_cooldown"] == 0:
+                    break
+                time.sleep(0.15)
+            else:
+                issues.append("flare_cooldown_expiry: slot 1 second-skill cooldown did not expire within 8 s")
+            editor_call("pie_asc_stamina", {"stamina": 10, "slot": 1})
+            flare_low = wait_rows("flare_low_stamina", lambda b, p: b["hp"] == 90
+                                  and p[0]["stamina"] == 50 and p[1]["stamina"] == 10, timeout=3)
+            if flare_low is None:
+                issues.append("flare_low_stamina: slot 1 stamina 10 did not replicate")
+            action("skill2", 1)
+            time.sleep(0.45)
+            rejected = action("read", 0)
+            samples["after_flare_low_stamina_reject"] = rejected
+            for group in rejected.values():
+                boss, players = boss_of(group), players_of(group)
+                if (boss is None or set(players) != {0, 1} or boss["hp"] != 90
+                        or players[0]["stamina"] != 50 or players[1]["stamina"] != 10
+                        or not cue2_ok(players, 0, 1) or not cue2_ok(players, 1, 1)):
+                    issues.append("after_flare_low_stamina_reject: Cinder Flare without enough stamina changed state or sent a cue")
+                    break
+            hud = wait_hud("hud_flare_low_stamina", lambda hs: hs[1]["local_skill2_name"] == "Cinder Flare"
+                           and hs[1]["local_skill2_cooldown"] == 0 and not hs[1]["local_skill2_ready"]
+                           and hs[1]["local_stamina"] == 10 and hs[1]["local_skill2_cost"] == 15)
+            if hud is None:
+                issues.append("hud_flare_low_stamina: HUD did not show Cinder Flare as not ready at 10 stamina")
+
+            # Wait for Ember Mend's 8 s cooldown then drain slot 0 to 10 stamina: the cast must be rejected.
+            deadline = time.monotonic() + 9.0
+            last_heal = 0.0
+            while time.monotonic() < deadline:
+                flat = [row for group in editor_call("pie_hud", {}).values() for row in group]
+                if any(row.get("local_health", 100) < 100 for row in flat) and time.monotonic() - last_heal > 0.8:
+                    editor_call("pie_asc_health", {"health": 100})
+                    last_heal = time.monotonic()
+                local0 = next((row for row in flat if row.get("local_slot") == 0), None)
+                if local0 is not None and local0["local_skill2_cooldown"] == 0:
+                    break
+                time.sleep(0.15)
+            else:
+                issues.append("mend_cooldown_expiry: slot 0 second-skill cooldown did not expire within 9 s")
+            editor_call("pie_asc_stamina", {"stamina": 10, "slot": 0})
+            mend_low = wait_rows("mend_low_stamina", lambda b, p: b["hp"] == 90
+                                 and p[0]["stamina"] == 10 and p[1]["stamina"] == 10, timeout=3)
+            if mend_low is None:
+                issues.append("mend_low_stamina: slot 0 stamina 10 did not replicate")
+            action("skill2", 0)
+            time.sleep(0.45)
+            rejected = action("read", 0)
+            samples["after_mend_low_stamina_reject"] = rejected
+            for group in rejected.values():
+                boss, players = boss_of(group), players_of(group)
+                if (boss is None or set(players) != {0, 1} or boss["hp"] != 90
+                        or players[0]["stamina"] != 10 or players[1]["stamina"] != 10
+                        or not cue2_ok(players, 0, 1) or not cue2_ok(players, 1, 1)):
+                    issues.append("after_mend_low_stamina_reject: Ember Mend without enough stamina changed state or sent a cue")
+                    break
+            hud = wait_hud("hud_mend_low_stamina", lambda hs: hs[0]["local_skill2_name"] == "Ember Mend"
+                           and hs[0]["local_skill2_cooldown"] == 0 and not hs[0]["local_skill2_ready"]
+                           and hs[0]["local_stamina"] == 10 and hs[0]["local_skill2_cost"] == 20)
+            if hud is None:
+                issues.append("hud_mend_low_stamina: HUD did not show Ember Mend as not ready at 10 stamina")
+
+            # D12-05 Cinder Flare resonance: a fresh Ember Mark (Nova 90 -> 60, slot 0 stamina 70) makes
+            # Cinder Flare deal 30 (20 x 1.5) to the Boss (60 -> 30), consume the mark and trigger Ember Echo
+            # (slot 0 70 -> 80, slot 1 100 - 15 + 10 = 95); total skill cue counts advance to 3/3 (slot 0
+            # Nova x2 + Mend x1, slot 1 Lance x2 + Flare x1) then 3/4 with Q cues 1/2 on both clients.
+            # If both hits land inside one Boss warning the second hit may also complete the co-op break
+            # (action Broken, break_count 2); the 30 damage confirms resonance applied before that, so the
+            # Broken state itself is not asserted here.
+            editor_call("pie_asc_health", {"health": 100})
+            editor_call("pie_asc_stamina", {"stamina": 100, "slot": 0})
+            editor_call("pie_asc_stamina", {"stamina": 100, "slot": 1})
+            echo_setup = wait_rows("echo_flare_setup", lambda b, p: b["hp"] == 90 and b["action"] != "Broken"
+                                   and b["ember_mark"] is False and p[0]["stamina"] == 100 and p[1]["stamina"] == 100,
+                                   timeout=3)
+            if echo_setup is None:
+                issues.append("echo_flare_setup: stamina 100/100 setup for flare resonance did not replicate")
+            action("skill", 0)
+            nova_again = wait_rows("nova_mark_again", lambda b, p: b["hp"] == 60 and b["action"] != "Broken"
+                                   and b["ember_mark"] is True and 2.0 < b["ember_mark_seconds"] <= 6.01
+                                   and p[0]["stamina"] == 70 and p[1]["stamina"] == 100
+                                   and p[0]["hp"] > 0 and p[1]["hp"] > 0
+                                   and cue_ok(p, 0, 3) and cue_ok(p, 1, 3), timeout=3)
+            if nova_again is None:
+                issues.append("nova_mark_again: Ember Nova did not mark the Boss (90->60) with p0 stamina 70 and skill cue counts 3/3")
+            action("skill2", 1)
+            flare_echo = wait_rows("flare_resonance", lambda b, p: b["hp"] == 30
+                                   and b["ember_mark"] is False and b["ember_mark_seconds"] == 0
+                                   and p[0]["stamina"] == 80 and p[1]["stamina"] == 95
+                                   and p[0]["hp"] > 0 and p[1]["hp"] > 0
+                                   and cue_ok(p, 0, 3) and cue_ok(p, 1, 4)
+                                   and cue2_ok(p, 0, 1) and cue2_ok(p, 1, 2), timeout=3)
+            if flare_echo is None:
+                issues.append("flare_resonance: Cinder Flare did not deal 30 (20 x 1.5) with Ember Mark resonance, consume the mark, trigger Ember Echo (+10 to both seats) or advance the cue counts")
+            else:
+                hud = wait_hud("hud_flare_resonance", lambda hs: hs[1]["local_skill2_cooldown"] > 0.5
+                               and not hs[1]["local_skill2_ready"] and abs(hs[1]["local_stamina"] - 95) < 0.1
+                               and abs(hs[0]["local_stamina"] - 80) < 0.1
+                               and hs[0]["boss_ember_marked"] is False and hs[0]["boss_ember_mark_seconds"] == 0)
+                if hud is None:
+                    issues.append("hud_flare_resonance: HUD did not show Cinder Flare on cooldown, Ember Echo stamina 80/95 or cleared Ember Mark")
+
+            # D12-06 Ember Ward: Ember Mend also grants a ~4 s State.EmberWard (-30% incoming damage) to both
+            # healed players. With the ward active a 20 probe drops health by only 14 (100 -> 86); after it
+            # expires the same probe drops the full 20 (100 -> 80). Health is set to 100 immediately before each
+            # probe and pie_asc_damage returns the server-side post-damage health, isolating the Boss's attacks.
+            editor_call("pie_asc_health", {"health": 100})
+            editor_call("pie_asc_stamina", {"stamina": 60, "slot": 0})
+            editor_call("pie_asc_stamina", {"stamina": 60, "slot": 1})
+            ward_setup = wait_rows("ward_setup", lambda b, p: b["hp"] == 30 and p[0]["stamina"] == 60
+                                   and p[1]["stamina"] == 60, timeout=3)
+            if ward_setup is None:
+                issues.append("ward_setup: 60/60 stamina did not replicate for the Ember Ward case")
+            deadline = time.monotonic() + 9.0
+            while time.monotonic() < deadline:
+                flat = [row for group in editor_call("pie_hud", {}).values() for row in group]
+                local0 = next((row for row in flat if row.get("local_slot") == 0), None)
+                if local0 is not None and local0["local_skill2_cooldown"] == 0:
+                    break
+                time.sleep(0.15)
+            else:
+                issues.append("ward_mend_cooldown: slot 0 Ember Mend cooldown did not expire before the Ember Ward case")
+            action("skill2", 0)
+            ward = wait_rows("ember_ward", lambda b, p: b["hp"] == 30 and p[0]["stamina"] == 70
+                             and p[1]["stamina"] == 90 and cue2_ok(p, 0, 2) and cue2_ok(p, 1, 2)
+                             and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True
+                             and p[0]["ember_ward_seconds"] > 0 and p[1]["ember_ward_seconds"] > 0, timeout=3)
+            if ward is None:
+                issues.append("ember_ward: Ember Mend did not spend 20, heal both seats to 70/90 or replicate Ember Ward state for the Ember Ward cast")
+            hud = wait_hud("hud_ember_ward", lambda hs: hs[0]["local_ember_ward"] is True
+                           and hs[0]["teammate_ember_ward"] is True
+                           and hs[1]["local_ember_ward"] is True
+                           and hs[1]["teammate_ember_ward"] is True
+                           and hs[0]["local_ember_ward_seconds"] > 0
+                           and hs[1]["local_ember_ward_seconds"] > 0, timeout=3)
+            if hud is None:
+                issues.append("hud_ember_ward: HUD did not show Ember Ward (local + teammate) with remaining seconds on both clients")
+            if not probe_health_ok(20, 86):
+                issues.append("ember_ward_reduction: Ember Ward did not reduce 20 incoming damage to 14 (server health should be 86)")
+            deadline = time.monotonic() + 5.5
+            last_heal = 0.0
+            while time.monotonic() < deadline:
+                if time.monotonic() - last_heal > 1.0:
+                    editor_call("pie_asc_health", {"health": 100})
+                    last_heal = time.monotonic()
+                time.sleep(0.2)
+            if not probe_health_ok(20, 80):
+                issues.append("ember_ward_expiry: Ember Ward did not expire (20 damage should drop server health to 80)")
+            expired = wait_rows("ember_ward_expired", lambda b, p: p[0]["ember_ward"] is False
+                                and p[1]["ember_ward"] is False, timeout=3)
+            if expired is None:
+                issues.append("ember_ward_expired: replicated Ember Ward state did not clear on expiry")
+            hud = wait_hud("hud_ember_ward_expired", lambda hs: hs[0]["local_ember_ward"] is False
+                           and hs[0]["teammate_ember_ward"] is False
+                           and hs[1]["local_ember_ward"] is False
+                           and hs[1]["teammate_ember_ward"] is False, timeout=3)
+            if hud is None:
+                issues.append("hud_ember_ward_expired: HUD still showed Ember Ward after it expired")
+    except Exception as exc:
+        issues.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        restored_status = editor_call("status", "")
+        while time.monotonic() < deadline:
+            restored_status = editor_call("status", "")
+            if not restored_status["playing"] and restored_status["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored_status["map"]}
+
+
+def _run_skill_edges(editor_call, initial):
+    """D12-08: default login gate skill run, E/Q key binding injection, ordinary enemy trades, temp/death cast rejections, respawn ward/cooldown rules, stamina caps and Boss Broken x resonance stacking."""
+    samples, issues = {}, []
+    skill_casts, second_casts = [0, 0], [0, 0]
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def players_of(group):
+        return {p["slot"]: p for p in group if "slot" in p}
+
+    def all_enemies(group):
+        return [p for p in group if "enemy" in p]
+
+    def living_enemy_of(group):
+        found = [p for p in all_enemies(group) if p["hp"] > 0 and not p["dead_tag"]]
+        return found[0] if len(found) == 1 else None
+
+    def boss_of(group):
+        found = [p for p in group if p.get("radius") is not None]
+        return found[0] if len(found) == 1 else None
+
+    def dist2d(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    def cues_ok(p):
+        # Server worlds never play cosmetic cues. skills counts every skill cue (E and Q), skills2 only Q cues.
+        return (all(p[s].get("skills") == (0 if p[s]["server"] else skill_casts[s] + second_casts[s]) for s in (0, 1))
+                and all(p[s].get("skills2") == (0 if p[s]["server"] else second_casts[s]) for s in (0, 1)))
+
+    def wait_state(label, predicate, timeout=6.0, kind="players"):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3:
+                for group in data.values():
+                    players = players_of(group)
+                    if set(players) != {0, 1}:
+                        break
+                    if kind == "enemy":
+                        entity = living_enemy_of(group)
+                        if entity is None or not predicate(entity, players):
+                            break
+                    elif kind == "boss":
+                        entity = boss_of(group)
+                        if entity is None or not predicate(entity, players):
+                            break
+                    elif not predicate(players):
+                        break
+                else:
+                    return data
+            time.sleep(0.12)
+        return None
+
+    def enemy_name_of(data):
+        if isinstance(data, dict):
+            for group in data.values():
+                living = living_enemy_of(group)
+                if living:
+                    return living["enemy"]
+        return None
+
+    def wait_dead_enemy(label, name, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3:
+                for group in data.values():
+                    players = players_of(group)
+                    matches = [e for e in all_enemies(group) if e["enemy"] == name]
+                    if (set(players) != {0, 1} or len(matches) != 1 or matches[0]["hp"] > 0
+                            or not matches[0]["dead_tag"] or matches[0]["action"] != "Dead"
+                            or not predicate(matches[0], players)):
+                        break
+                else:
+                    return data
+            time.sleep(0.12)
+        return None
+
+    def wait_no_enemies(label, timeout=7.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            if isinstance(data, dict) and len(data) == 3 and all(not all_enemies(group) for group in data.values()):
+                samples[label] = data
+                return data
+            time.sleep(0.15)
+        return None
+
+    def wait_hud(label, predicate, timeout=6.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = editor_call("pie_hud", {})
+            samples[label] = data
+            flat = [row for group in data.values() for row in group]
+            if len(flat) == 2 and {row["local_slot"] for row in flat} == {0, 1}:
+                by_slot = {row["local_slot"]: row for row in flat}
+                if predicate(by_slot):
+                    return by_slot
+            time.sleep(0.12)
+        return None
+
+    def wait_ready(label, slot, second, timeout=12.0):
+        key = "local_skill2_cooldown" if second else "local_skill_cooldown"
+        if wait_hud(label, lambda hs: hs[slot][key] == 0, timeout=timeout) is None:
+            issues.append(f"{label}: slot {slot} {'Q' if second else 'E'} cooldown did not expire")
+            return False
+        return True
+
+    def reset_players(label, stamina=(100, 100), health=100):
+        editor_call("pie_asc_health", {"health": health})
+        editor_call("pie_asc_stamina", {"stamina": stamina[0], "slot": 0})
+        editor_call("pie_asc_stamina", {"stamina": stamina[1], "slot": 1})
+        ok = wait_state(label, lambda p: abs(p[0]["hp"] - health) < 0.01 and abs(p[1]["hp"] - health) < 0.01
+                        and abs(p[0]["stamina"] - stamina[0]) < 0.01 and abs(p[1]["stamina"] - stamina[1]) < 0.01
+                        and not p[0]["dead"] and not p[1]["dead"], timeout=3.0)
+        if ok is None:
+            issues.append(f"{label}: health/stamina reset to {health}/{stamina} did not replicate")
+            return False
+        return True
+
+    def snapshot_effects(label, expected, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        effects = None
+        while time.monotonic() < deadline:
+            worlds = editor_call("pie_snapshot", {})
+            report = network_report(worlds)
+            rows = _respawn_rows(worlds)
+            server_worlds = report.get("server_worlds", [])
+            if len(server_worlds) == 1:
+                effects = {entry.get("slot"): entry.get("active_effects")
+                           for entry in rows.get(server_worlds[0], {}).values()}
+                if effects == expected:
+                    break
+            time.sleep(0.12)
+        samples[label] = effects
+        return effects
+
+    try:
+        _skill_pie_start(editor_call, samples)
+        if wait_state("edge_baseline", lambda p: p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100, timeout=4.0) is None:
+            issues.append("edge_baseline: both seated characters not at full health/stamina")
+        if wait_hud("edge_hud_baseline", lambda hs: hs[0]["local_skill_name"] == "Ember Nova"
+                    and hs[1]["local_skill_name"] == "Cinder Lance"
+                    and hs[0]["local_skill2_name"] == "Ember Mend"
+                    and hs[1]["local_skill2_name"] == "Cinder Flare"
+                    and all(h["local_skill_cooldown"] == 0 and h["local_skill2_cooldown"] == 0 for h in hs.values()),
+                    timeout=4.0) is None:
+            issues.append("edge_hud_baseline: HUD did not show ready seat skills on both clients")
+
+        # --- 1. Real E/Q key binding injection (owning client InputKey -> BindKey -> RequestSkill/RequestSkill2) ---
+        skill_casts[0] += 1
+        action("key_e", 0)
+        if wait_state("key_e_nova", lambda p: p[0]["stamina"] == 70 and p[1]["stamina"] == 100
+                      and p[0]["hp"] == 100 and p[1]["hp"] == 100 and cues_ok(p), timeout=3.0) is None:
+            issues.append("key_e_nova: injected E key did not cast Ember Nova through the key binding")
+        if wait_hud("key_e_hud", lambda hs: hs[0]["local_skill_cooldown"] > 0.5 and not hs[0]["local_skill_ready"]
+                    and abs(hs[0]["local_stamina"] - 70) < 0.1 and hs[1]["local_skill_cooldown"] == 0
+                    and hs[1]["local_skill_ready"], timeout=3.0) is None:
+            issues.append("key_e_hud: injected E key did not show slot 0 cooldown/stamina in HUD")
+        editor_call("pie_asc_stamina", {"stamina": 40, "slot": 0})
+        editor_call("pie_asc_stamina", {"stamina": 30, "slot": 1})
+        if wait_state("key_q_setup", lambda p: p[0]["stamina"] == 40 and p[1]["stamina"] == 30, timeout=3.0) is None:
+            issues.append("key_q_setup: 40/30 stamina did not replicate")
+        second_casts[0] += 1
+        action("key_q", 0)
+        if wait_state("key_q_mend", lambda p: p[0]["stamina"] == 50 and p[1]["stamina"] == 60
+                      and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True
+                      and p[0]["ember_ward_seconds"] > 0 and p[1]["ember_ward_seconds"] > 0
+                      and cues_ok(p), timeout=3.0) is None:
+            issues.append("key_q_mend: injected Q key did not cast Ember Mend (or ward/cue state mismatched)")
+        if wait_hud("key_q_hud", lambda hs: hs[0]["local_skill2_cooldown"] > 0.5 and not hs[0]["local_skill2_ready"]
+                    and hs[0]["local_ember_ward"] is True and hs[0]["teammate_ember_ward"] is True
+                    and hs[1]["local_ember_ward"] is True and hs[1]["teammate_ember_ward"] is True
+                    and hs[1]["local_skill2_cooldown"] == 0, timeout=3.0) is None:
+            issues.append("key_q_hud: injected Q key did not show cooldown/Ember Ward in HUD")
+
+        # --- 2. Ordinary melee enemy: Nova + fresh Ember Mark, marked Lance + Echo with stamina caps, unmarked Flare kill ---
+        wait_ready("enemy_b_wait_nova", 0, False, timeout=8.0)
+        wait_ready("enemy_b_wait_mend", 0, True, timeout=10.0)
+        if wait_state("enemy_b_ward_gone", lambda p: p[0]["ember_ward"] is False and p[1]["ember_ward"] is False,
+                      timeout=5.0) is None:
+            issues.append("enemy_b_ward_gone: Ember Ward from the key test did not expire before the enemy phase")
+        reset_players("enemy_b_setup", (100, 100), 100)
+        pre = action("read", 0)
+        if any(all_enemies(group) for group in pre.values()):
+            issues.append("enemy_b_setup: an enemy was already present before spawning")
+        action("enemy", 1)
+        spawned = wait_state("enemy_b_spawn", lambda e, p: e["hp"] == 100 and e["ember_mark"] is False,
+                             timeout=4.0, kind="enemy")
+        enemy_b = enemy_name_of(spawned) if spawned is not None else None
+        if enemy_b is None:
+            issues.append("enemy_b_spawn: ordinary enemy did not spawn at full health in front of slot 1")
+        else:
+            action("approach", 0)
+            if wait_state("enemy_b_nova_range", lambda e, p: dist2d(p[0]["pos"], e["pos"]) < 330.0,
+                          timeout=4.0, kind="enemy") is None:
+                issues.append("enemy_b_nova_range: slot 0 approach did not reach Ember Nova range")
+            skill_casts[0] += 1
+            action("skill", 0)
+            if wait_state("enemy_b_nova", lambda e, p: e["hp"] == 70 and e["ember_mark"] is True
+                          and e["ember_mark_seconds"] > 3.5
+                          and p[0]["stamina"] == 70 and p[1]["stamina"] == 100 and cues_ok(p),
+                          timeout=3.0, kind="enemy") is None:
+                issues.append("enemy_b_nova: Ember Nova on an ordinary enemy did not deal 30, spend 30 stamina or apply Ember Mark")
+            editor_call("pie_asc_stamina", {"stamina": 95, "slot": 0})
+            if wait_state("enemy_b_lance_setup", lambda e, p: e["hp"] == 70 and e["ember_mark"] is True
+                          and e["ember_mark_seconds"] > 2.5
+                          and p[0]["stamina"] == 95 and p[1]["stamina"] == 100, timeout=3.0, kind="enemy") is None:
+                issues.append("enemy_b_lance_setup: marked enemy + 95/100 stamina setup did not replicate")
+            skill_casts[1] += 1
+            action("skill", 1)
+            resonance = wait_state("enemy_b_marked_lance", lambda e, p: e["hp"] == 10 and not e["dead_tag"]
+                                   and e["ember_mark"] is False and e["ember_mark_seconds"] == 0
+                                   and p[0]["stamina"] == 100 and p[1]["stamina"] == 85 and cues_ok(p),
+                                   timeout=3.0, kind="enemy")
+            if resonance is None:
+                issues.append("enemy_b_marked_lance: marked Cinder Lance on an ordinary enemy did not deal 60 (70->10), consume the mark or trigger Ember Echo with the stamina cap (95+10->100, 100-25+10=85)")
+            elif wait_hud("enemy_b_hud", lambda hs: hs[1]["local_skill_cooldown"] > 0.5
+                          and not hs[1]["local_skill_ready"] and abs(hs[1]["local_stamina"] - 85) < 0.1
+                          and abs(hs[0]["local_stamina"] - 100) < 0.1, timeout=3.0) is None:
+                issues.append("enemy_b_hud: marked Lance cooldown/stamina (100/85) not shown in HUD")
+            second_casts[1] += 1
+            action("skill2", 1)
+            if wait_dead_enemy("enemy_b_flare_kill", enemy_b, lambda e, p: e["ember_mark"] is False
+                               and p[0]["stamina"] == 100 and p[1]["stamina"] == 70 and cues_ok(p),
+                               timeout=3.0) is None:
+                issues.append("enemy_b_flare_kill: Cinder Flare did not finish the 10 hp ordinary enemy (cost 15, no Ember Echo)")
+            if wait_no_enemies("enemy_b_cleared", timeout=7.0) is None:
+                issues.append("enemy_b_cleared: ordinary enemy corpse did not despawn")
+
+        # --- 3. Ordinary enemy: Mend ward/clamp vs its Jab (10 -> 7), unmarked Flare 20, unmarked Lance 40, Nova mark, lethal marked Lance with no Ember Echo ---
+        wait_ready("enemy_c_wait_nova", 0, False, timeout=8.0)
+        wait_ready("enemy_c_wait_lance", 1, False, timeout=8.0)
+        wait_ready("enemy_c_wait_flare", 1, True, timeout=8.0)
+        wait_ready("enemy_c_wait_mend", 0, True, timeout=12.0)
+        reset_players("enemy_c_setup", (70, 95), 100)
+        action("enemy", 1)
+        spawned = wait_state("enemy_c_spawn", lambda e, p: e["hp"] == 100 and e["ember_mark"] is False
+                             and p[0]["stamina"] == 70 and p[1]["stamina"] == 95, timeout=4.0, kind="enemy")
+        enemy_c = enemy_name_of(spawned) if spawned is not None else None
+        if enemy_c is None:
+            issues.append("enemy_c_spawn: second ordinary enemy did not spawn")
+        else:
+            first_jab = wait_state("enemy_c_first_jab", lambda e, p: e["landed"] >= 1 and e["action"] == "Recover"
+                                   and e["focus"] in (0, 1)
+                                   and p[e["focus"]]["hp"] == 90 and p[1 - e["focus"]]["hp"] == 100,
+                                   timeout=6.0, kind="enemy")
+            if first_jab is None:
+                issues.append("enemy_c_first_jab: ordinary enemy did not land an unwarded Jab (100 -> 90) on its focused player")
+            else:
+                first_enemy = living_enemy_of(next(iter(first_jab.values())))
+                base_landed = first_enemy["landed"]
+                focus = first_enemy["focus"]
+                other = 1 - focus
+                editor_call("pie_asc_health", {"health": 100})
+                second_casts[0] += 1
+                action("skill2", 0)
+                if wait_state("enemy_c_mend", lambda e, p: e["hp"] == 100
+                              and p[0]["stamina"] == 80 and p[1]["stamina"] == 100
+                              and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True
+                              and p[0]["ember_ward_seconds"] > 0 and p[1]["ember_ward_seconds"] > 0
+                              and cues_ok(p), timeout=3.0, kind="enemy") is None:
+                    issues.append("enemy_c_mend: Ember Mend did not restore 70->80 (self), clamp slot 1 95->100, spend 20 or ward both players")
+                if wait_state("enemy_c_ward_jab", lambda e, p: e["landed"] > base_landed
+                              and p[focus]["hp"] == 93 and p[other]["hp"] == 100
+                              and p[focus]["ember_ward"] is True and p[focus]["ember_ward_seconds"] > 0
+                              and not e["dead_tag"], timeout=4.0, kind="enemy") is None:
+                    issues.append(f"enemy_c_ward_jab: ordinary enemy Jab under Ember Ward did not deal 7 (slot {focus} health 100 -> 93)")
+            editor_call("pie_asc_health", {"health": 100})
+            editor_call("pie_asc_stamina", {"stamina": 100, "slot": 0})
+            editor_call("pie_asc_stamina", {"stamina": 100, "slot": 1})
+            if wait_state("enemy_c_flare_setup", lambda e, p: e["hp"] == 100 and p[0]["stamina"] == 100
+                          and p[1]["stamina"] == 100 and not p[0]["dead"] and not p[1]["dead"],
+                          timeout=3.0, kind="enemy") is None:
+                issues.append("enemy_c_flare_setup: 100/100 stamina reset did not replicate")
+            second_casts[1] += 1
+            action("skill2", 1)
+            if wait_state("enemy_c_flare", lambda e, p: e["hp"] == 80 and e["ember_mark"] is False
+                          and p[0]["stamina"] == 100 and p[1]["stamina"] == 85 and cues_ok(p),
+                          timeout=3.0, kind="enemy") is None:
+                issues.append("enemy_c_flare: unmarked Cinder Flare on an ordinary enemy did not deal 20 (100->80), spend 15 or skip Ember Echo")
+            skill_casts[1] += 1
+            action("skill", 1)
+            if wait_state("enemy_c_unmarked_lance", lambda e, p: e["hp"] == 40 and e["ember_mark"] is False
+                          and p[0]["stamina"] == 100 and p[1]["stamina"] == 60 and cues_ok(p),
+                          timeout=3.0, kind="enemy") is None:
+                issues.append("enemy_c_unmarked_lance: unmarked Cinder Lance on an ordinary enemy did not deal 40 (80->40) or spend 25")
+            wait_ready("enemy_c_lance_ready", 1, False, timeout=8.0)
+            editor_call("pie_asc_health", {"health": 100})
+            time.sleep(0.3)
+            action("approach", 0)
+            if wait_state("enemy_c_nova_range", lambda e, p: dist2d(p[0]["pos"], e["pos"]) < 330.0,
+                          timeout=4.0, kind="enemy") is None:
+                issues.append("enemy_c_nova_range: slot 0 approach did not reach Ember Nova range")
+            skill_casts[0] += 1
+            action("skill", 0)
+            if wait_state("enemy_c_nova", lambda e, p: e["hp"] == 10 and e["ember_mark"] is True
+                          and e["ember_mark_seconds"] > 0 and p[0]["stamina"] == 70 and p[1]["stamina"] == 60
+                          and cues_ok(p), timeout=3.0, kind="enemy") is None:
+                issues.append("enemy_c_nova: Ember Nova did not bring the ordinary enemy 40->10 with Ember Mark")
+            editor_call("pie_asc_health", {"health": 100})
+            skill_casts[1] += 1
+            action("skill", 1)
+            if wait_dead_enemy("enemy_c_marked_lance_lethal", enemy_c,
+                               lambda e, p: e["ember_mark"] is False and e["ember_mark_seconds"] == 0
+                               and p[0]["stamina"] == 70 and p[1]["stamina"] == 35 and cues_ok(p),
+                               timeout=3.0) is None:
+                issues.append("enemy_c_marked_lance_lethal: lethal marked Cinder Lance did not kill the 10 hp enemy or wrongly triggered Ember Echo (expected stamina 70/35 without a +10 refund)")
+            if wait_no_enemies("enemy_c_cleared", timeout=7.0) is None:
+                issues.append("enemy_c_cleared: second ordinary enemy corpse did not despawn")
+
+        # --- 4. Temporary combat state blocks E/Q; manual respawn clears it; ward + cooldowns across manual respawn ---
+        reset_players("temp_setup", (100, 100), 100)
+        wait_ready("temp_wait_e0", 0, False, timeout=12.0)
+        wait_ready("temp_wait_q0", 0, True, timeout=12.0)
+        wait_ready("temp_wait_e1", 1, False, timeout=12.0)
+        wait_ready("temp_wait_q1", 1, True, timeout=12.0)
+        if wait_hud("temp_hud_ready", lambda hs: all(h["local_skill_ready"] and h["local_skill2_ready"]
+                                                    for h in hs.values()), timeout=3.0) is None:
+            issues.append("temp_hud_ready: skills were not ready before the temporary-state rejection check")
+        trigger = editor_call("pie_asc_temp_state", {})
+        samples["temp_state_trigger"] = trigger
+        if wait_state("temp_state_applied", lambda p: p[0]["temp"] == 3 and p[1]["temp"] == 3
+                      and p[0]["max_stamina"] == 120 and p[1]["max_stamina"] == 120
+                      and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100, timeout=3.0) is None:
+            issues.append("temp_state_applied: Downed/Stunned/Combo tags or the 120 MaxStamina buff did not replicate")
+        for slot, name in ((0, "skill"), (0, "skill2"), (1, "skill"), (1, "skill2")):
+            action(name, slot)
+        time.sleep(0.45)
+        if wait_state("temp_state_reject", lambda p: p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["temp"] == 3 and p[1]["temp"] == 3 and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and cues_ok(p), timeout=1.5) is None:
+            issues.append("temp_state_reject: E/Q casts under Downed/Stunned/Combo were not all rejected without cost or cues")
+        if wait_hud("temp_state_reject_hud", lambda hs: all(h["local_skill_cooldown"] == 0
+                                                           and h["local_skill2_cooldown"] == 0 for h in hs.values()),
+                    timeout=2.0) is None:
+            issues.append("temp_state_reject_hud: rejected casts under temporary state started a cooldown")
+        samples["temp_manual_respawn_trigger"] = editor_call("pie_respawn", {"source": "client"})
+        if wait_state("temp_manual_respawn", lambda p: p[0]["temp"] == 0 and p[1]["temp"] == 0
+                      and p[0]["max_stamina"] == 100 and p[1]["max_stamina"] == 100
+                      and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and not p[0]["dead"] and not p[1]["dead"], timeout=4.0) is None:
+            issues.append("temp_manual_respawn: manual respawn did not clear the temporary state/buff or restore health/stamina")
+        if wait_hud("temp_manual_respawn_hud", lambda hs: all(h["local_skill_cooldown"] == 0
+                                                             and h["local_skill2_cooldown"] == 0 for h in hs.values()),
+                    timeout=2.0) is None:
+            issues.append("temp_manual_respawn_hud: skills were not ready after the rejected temp-state casts were cleared")
+        skill_casts[:] = [0, 0]
+        second_casts[:] = [0, 0]
+
+        reset_players("manual_ward_setup", (100, 100), 100)
+        skill_casts[0] += 1
+        action("skill", 0)
+        second_casts[0] += 1
+        action("skill2", 0)
+        if wait_state("manual_ward_mend", lambda p: p[0]["stamina"] == 80 and p[1]["stamina"] == 100
+                      and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True and cues_ok(p),
+                      timeout=3.0) is None:
+            issues.append("manual_ward_mend: slot 0 Nova+Mend did not leave 80/100 stamina, ward both players and cue")
+        skill_casts[1] += 1
+        action("skill", 1)
+        second_casts[1] += 1
+        action("skill2", 1)
+        if wait_state("manual_ward_cast", lambda p: p[0]["stamina"] == 80 and p[1]["stamina"] == 60
+                      and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True and cues_ok(p),
+                      timeout=3.0) is None:
+            issues.append("manual_ward_cast: slot 1 Lance+Flare did not leave 80/60 stamina, keep ward or cue")
+        samples["ward_manual_respawn_trigger"] = editor_call("pie_respawn", {"source": "client"})
+        if wait_state("ward_manual_respawn", lambda p: p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["max_stamina"] == 100 and p[1]["max_stamina"] == 100
+                      and p[0]["ember_ward"] is False and p[1]["ember_ward"] is False
+                      and not p[0]["dead"] and not p[1]["dead"] and p[0]["temp"] == 0 and p[1]["temp"] == 0,
+                      timeout=4.0) is None:
+            issues.append("ward_manual_respawn: manual respawn did not clear Ember Ward and restore health/stamina")
+        skill_casts[:] = [0, 0]
+        second_casts[:] = [0, 0]
+        effects = snapshot_effects("ward_manual_respawn_effects", {0: 2, 1: 2})
+        if effects != {0: 2, 1: 2}:
+            issues.append(f"ward_manual_respawn_effects: expected only the persistent cooldown effects (2 per player; Ember Ward GE removed), got {effects}")
+        if wait_hud("ward_manual_respawn_hud", lambda hs: all(
+                h["local_skill_cooldown"] > 0.0 and h["local_skill2_cooldown"] > 0.0
+                and not h["local_skill_ready"] and not h["local_skill2_ready"]
+                and h["local_ember_ward"] is False and h["teammate_ember_ward"] is False
+                for h in hs.values()), timeout=2.0) is None:
+            issues.append("ward_manual_respawn_hud: cooldowns were not preserved or Ember Ward was still shown after respawn")
+        action("skill", 1)
+        action("skill2", 0)
+        time.sleep(0.4)
+        if wait_state("ward_manual_respawn_reject", lambda p: p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["ember_ward"] is False and p[1]["ember_ward"] is False and cues_ok(p),
+                      timeout=1.5) is None:
+            issues.append("ward_manual_respawn_reject: casts after respawn during the preserved cooldowns were not rejected")
+        wait_ready("manual_wait_q0", 0, True, timeout=10.0)
+
+        # --- 5. Death blocks E/Q; auto respawn clears ward and keeps the remaining Ember Mend cooldown ---
+        if wait_state("auto_ward_gone", lambda p: p[0]["ember_ward"] is False and p[1]["ember_ward"] is False,
+                      timeout=6.0) is None:
+            issues.append("auto_ward_gone: Ember Ward from the manual-respawn cast did not expire")
+        reset_players("auto_setup", (100, 100), 100)
+        second_casts[0] += 1
+        action("skill2", 0)
+        if wait_state("auto_mend", lambda p: p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True and cues_ok(p),
+                      timeout=3.0) is None:
+            issues.append("auto_mend: Ember Mend did not ward both players (and clamp 100/100) before death")
+        samples["auto_death"] = editor_call("pie_asc_damage", {"amount": 200})
+        if wait_state("auto_dead", lambda p: p[0]["dead"] is True and p[1]["dead"] is True
+                      and p[0]["hp"] == 0 and p[1]["hp"] == 0, timeout=3.0) is None:
+            issues.append("auto_dead: both players did not die from the 200 probe")
+        for slot, name in ((0, "skill"), (0, "skill2"), (1, "skill"), (1, "skill2")):
+            action(name, slot)
+        time.sleep(0.45)
+        if wait_state("auto_dead_reject", lambda p: p[0]["dead"] is True and p[1]["dead"] is True
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["hp"] == 0 and p[1]["hp"] == 0 and cues_ok(p), timeout=1.5) is None:
+            issues.append("auto_dead_reject: E/Q casts while dead were not rejected without cost or cues")
+        death_time = time.monotonic()
+        respawned = wait_state("auto_respawned", lambda p: p[0]["dead"] is False and p[1]["dead"] is False
+                               and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                               and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                               and p[0]["ember_ward"] is False and p[1]["ember_ward"] is False
+                               and p[0]["temp"] == 0 and p[1]["temp"] == 0, timeout=8.0)
+        samples["auto_respawn_seconds"] = time.monotonic() - death_time
+        if respawned is None:
+            issues.append("auto_respawned: automatic respawn did not restore full health/stamina without Ember Ward")
+        skill_casts[:] = [0, 0]
+        second_casts[:] = [0, 0]
+        effects = snapshot_effects("auto_respawn_effects", {0: 1, 1: 0}, timeout=1.5)
+        if effects != {0: 1, 1: 0}:
+            issues.append(f"auto_respawn_effects: expected only slot 0's persistent Ember Mend cooldown (1) and no effect on slot 1, got {effects}")
+        if wait_hud("auto_respawn_hud", lambda hs: hs[0]["local_skill2_cooldown"] > 0.0
+                    and not hs[0]["local_skill2_ready"] and hs[0]["local_skill_cooldown"] == 0
+                    and hs[0]["local_ember_ward"] is False and hs[0]["teammate_ember_ward"] is False
+                    and hs[1]["local_ember_ward"] is False and hs[1]["teammate_ember_ward"] is False
+                    and hs[1]["local_skill_cooldown"] == 0 and hs[1]["local_skill2_cooldown"] == 0,
+                    timeout=2.0) is None:
+            issues.append("auto_respawn_hud: Ember Mend cooldown was not preserved across auto respawn or Ember Ward was still shown")
+        reset_players("auto_respawn_ready_setup", (100, 100), 100)
+        action("skill2", 0)
+        time.sleep(0.45)
+        if wait_state("auto_respawn_reject", lambda p: p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["ember_ward"] is False and p[1]["ember_ward"] is False and cues_ok(p),
+                      timeout=1.5) is None:
+            issues.append("auto_respawn_reject: Ember Mend cast during the preserved cooldown after auto respawn was not rejected")
+        wait_ready("auto_wait_mend", 0, True, timeout=8.0)
+
+        # --- 6. Boss Broken x resonance stacking with Ember Ward active (outgoing damage unchanged) ---
+        wait_ready("boss_wait_e0", 0, False, timeout=8.0)
+        wait_ready("boss_wait_q0", 0, True, timeout=8.0)
+        wait_ready("boss_wait_e1", 1, False, timeout=8.0)
+        wait_ready("boss_wait_q1", 1, True, timeout=8.0)
+        if wait_hud("boss_hud_ready", lambda hs: all(h["local_skill_ready"] and h["local_skill2_ready"]
+                                                    for h in hs.values()), timeout=3.0) is None:
+            issues.append("boss_hud_ready: skills were not ready before the Boss Broken stacking check")
+        reset_players("boss_setup", (100, 100), 100)
+        action("boss", 0)
+        opening = None
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples["boss_opening"] = data
+            if isinstance(data, dict) and len(data) == 3:
+                for group in data.values():
+                    b, p = boss_of(group), players_of(group)
+                    if (b is None or set(p) != {0, 1} or b["hp"] != 240 or b["action"] not in ("Quake", "Cleave")
+                            or b["seconds"] <= 1.2 or p[0]["hp"] != 100 or p[1]["hp"] != 100):
+                        break
+                else:
+                    opening = data
+                    break
+            time.sleep(0.05)
+        if opening is None:
+            issues.append("boss_opening: Boss warning did not start for the Broken stacking check")
+        else:
+            # Two distinct basic attacks during one warning complete the co-op break and keep Nova/Lance ready.
+            action("attack", 0)
+            action("attack", 1)
+            if wait_state("boss_broken_basic", lambda b, p: b["action"] == "Broken" and b["broken"] is True
+                          and b["hp"] == 200 and b["broken_seconds"] > 0 and b["break_count"] == 1
+                          and p[0]["hp"] > 0 and p[1]["hp"] > 0, timeout=2.5, kind="boss") is None:
+                issues.append("boss_broken_basic: two players' basic attacks did not complete the co-op break (Boss 240->200)")
+            # Ember Mend first (ward both, stamina clamps at 100/100), then Nova during Broken: 30 x 1.5 = 45 -> 155.
+            second_casts[0] += 1
+            skill_casts[0] += 1
+            action("skill2", 0)
+            action("skill", 0)
+            if wait_state("boss_nova_broken", lambda b, p: b["action"] == "Broken" and b["broken"] is True
+                          and b["hp"] == 155 and b["ember_mark"] is True and b["ember_mark_seconds"] > 0
+                          and p[0]["stamina"] == 70 and p[1]["stamina"] == 100
+                          and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                          and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True
+                          and cues_ok(p), timeout=2.0, kind="boss") is None:
+                issues.append("boss_nova_broken: Ember Nova during Broken with Ember Ward did not deal 45 (Boss 200->155), mark the Boss or clamp Mend stamina at 100/100")
+            # Marked Lance during Broken: 40 x 1.5 Broken x 1.5 Mark = 90 -> 65, crossing half health into Shift; Echo 80/85.
+            skill_casts[1] += 1
+            action("skill", 1)
+            if wait_state("boss_lance_broken", lambda b, p: b["hp"] == 65 and b["action"] == "Shift"
+                          and b["broken"] is False and b["ember_mark"] is False and b["ember_mark_seconds"] == 0
+                          and p[0]["stamina"] == 80 and p[1]["stamina"] == 85
+                          and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                          and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True
+                          and cues_ok(p), timeout=2.0, kind="boss") is None:
+                issues.append("boss_lance_broken: marked Cinder Lance during Broken with Ember Ward did not deal 90 (Boss 155->65), trigger Ember Echo (80/85) or transition to Shift")
+    except Exception as exc:
+        issues.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        restored_status = editor_call("status", "")
+        while time.monotonic() < deadline:
+            restored_status = editor_call("status", "")
+            if not restored_status["playing"] and restored_status["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored_status["map"]}
+
+
+def test_skill(editor_call, suite="main"):
+    """D12-01..D12-08: main checks the seat skills, Ember Mark resonance/echo and Ember Ward; edges covers the default login gate run, real E/Q key injection, ordinary enemy trades, temp/death cast rejections, respawn ward/cooldown rules, stamina caps and Boss Broken x resonance stacking."""
+    if suite not in ("main", "edges", "all"):
+        raise ValueError("Invalid suite")
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    if suite == "main":
+        return _run_skill_main(editor_call, initial)
+    if suite == "edges":
+        return _run_skill_edges(editor_call, initial)
+    main = _run_skill_main(editor_call, initial)
+    if editor_call("status", "")["playing"]:
+        return {"passed": False, "suite": "all",
+                "issues": ["main: editor still playing after the main suite"] + ["main: " + item for item in main["issues"]],
+                "samples": {"main": main["samples"]}, "restored_map": main["restored_map"]}
+    edges = _run_skill_edges(editor_call, initial)
+    issues = ["main: " + item for item in main["issues"]] + ["edges: " + item for item in edges["issues"]]
+    return {"passed": not issues, "suite": "all", "issues": issues,
+            "samples": {"main": main["samples"], "edges": edges["samples"]},
+            "restored_map": edges["restored_map"]}
+
+
+def test_feedback(editor_call):
+    """D11-01: authoritative hit feedback on both clients: probe basic (PlayerBasic 20), Ember Nova skill (PlayerSkill 30), pie_asc_damage (Debug 8), ordinary enemy Jab (EnemyMelee 10) and Boss Quake (BossAttack 16) each add one floating number per damage event, expire after about 1.1 s without residue and never duplicate."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def wait_read(label, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3:
+                groups = list(data.values())
+                if all(len([p for p in g if "slot" in p]) == 2 for g in groups) and predicate(data):
+                    return data
+            time.sleep(0.05)
+        return None
+
+    def wait_hud(label, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = editor_call("pie_hud", {})
+            samples[label] = data
+            flat = [row for group in data.values() for row in group]
+            if len(flat) == 2 and {row["local_slot"] for row in flat} == {0, 1}:
+                by_slot = {row["local_slot"]: row for row in flat}
+                if predicate(by_slot):
+                    return by_slot
+            time.sleep(0.05)
+        return None
+
+    def target_hp_ok(data, expected):
+        return all([p["hp"] for p in group if "target" in p] == [expected] for group in data.values())
+
+    def players_hp_ok(data, expected):
+        for group in data.values():
+            ps = {p["slot"]: p for p in group if "slot" in p}
+            if set(ps) != {0, 1}:
+                return False
+            if any(abs(ps[slot]["hp"] - expected[slot]) > 0.01 for slot in expected):
+                return False
+        return True
+
+    def stop_pie():
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            current = editor_call("status", "")
+            if not current["playing"] and current["map"] == initial["map"]:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def floater_ok(hs, total, amount, kind):
+        return all(h["hit_feedback_total"] == total and h["hit_feedback_count"] >= 1
+                   and abs(h["hit_feedback_last_amount"] - amount) < 0.05
+                   and h["hit_feedback_last_kind"] == kind and h["hit_feedback_last_age"] >= 0.0
+                   and h["hit_feedback_last_age"] < 1.1 for h in hs.values())
+
+    def expired_ok(hs, total):
+        return all(h["hit_feedback_count"] == 0 and h["hit_feedback_total"] == total
+                   and h["hit_feedback_last_age"] > 1.0 for h in hs.values())
+
+    try:
+        # --- Session 1: probe target basic/skill, debug probe, ordinary enemy melee ---
+        _skill_pie_start(editor_call, samples)
+        if wait_read("feedback_baseline", lambda d: players_hp_ok(d, {0: 100, 1: 100}), 4.0) is None:
+            issues.append("feedback_baseline: seated players are not at 100 health")
+        if wait_hud("feedback_hud_baseline", lambda hs: all(
+                h["hit_feedback_count"] == 0 and h["hit_feedback_total"] == 0
+                and h["hit_feedback_last_amount"] == 0 and h["hit_feedback_last_kind"] == 0
+                and h["hit_feedback_last_age"] < 0 for h in hs.values()), 4.0) is None:
+            issues.append("feedback_hud_baseline: HUD did not start with zero hit feedback")
+
+        action("target", 0)
+        if wait_read("feedback_target", lambda d: target_hp_ok(d, 100), 3.0) is None:
+            issues.append("feedback_target: probe target fixture did not replicate at 100 health")
+
+        action("attack", 0)
+        if wait_read("feedback_basic_hit", lambda d: target_hp_ok(d, 80), 2.5) is None:
+            issues.append("feedback_basic_hit: basic attack did not take the probe target 100 -> 80")
+        if wait_hud("feedback_basic", lambda hs: floater_ok(hs, 1, 20.0, 0), 2.0) is None:
+            issues.append("feedback_basic: both clients did not receive exactly one PlayerBasic 20 floater")
+        if wait_hud("feedback_basic_expired", lambda hs: expired_ok(hs, 1), 3.5) is None:
+            issues.append("feedback_basic_expired: PlayerBasic floater did not expire after about 1.1 s")
+        time.sleep(0.2)
+        stable = [row for group in editor_call("pie_hud", {}).values() for row in group]
+        if len(stable) != 2 or any(row["hit_feedback_count"] != 0 or row["hit_feedback_total"] != 1 for row in stable):
+            issues.append("feedback_basic_stable: expired PlayerBasic floater reappeared or duplicated")
+
+        action("skill", 0)
+        if wait_read("feedback_skill_hit", lambda d: target_hp_ok(d, 50) and all(
+                any(p["slot"] == 0 and abs(p["stamina"] - 70) < 0.01 for p in g if "slot" in p)
+                for g in d.values()), 2.5) is None:
+            issues.append("feedback_skill_hit: Ember Nova did not take the probe target 80 -> 50 (or slot 0 stamina 70)")
+        if wait_hud("feedback_skill", lambda hs: floater_ok(hs, 2, 30.0, 1), 2.0) is None:
+            issues.append("feedback_skill: both clients did not receive exactly one PlayerSkill 30 floater")
+        if wait_hud("feedback_skill_expired", lambda hs: expired_ok(hs, 2), 3.5) is None:
+            issues.append("feedback_skill_expired: PlayerSkill floater did not expire after about 1.1 s")
+
+        probe = editor_call("pie_asc_damage", {"amount": 8})
+        samples["feedback_debug_probe"] = probe
+        if len(probe) != 2 or any(not d.get("applied") for d in probe):
+            issues.append("feedback_debug_probe: pie_asc_damage did not apply to both players")
+        # Floater lifetime is about 1.1 s while replicated player health arrives later, so poll the HUD
+        # first and confirm the replicated health drop afterwards.
+        if wait_hud("feedback_debug", lambda hs: floater_ok(hs, 4, 8.0, 4), 2.5) is None:
+            issues.append("feedback_debug: both clients did not receive two Debug 8 floaters (total 4)")
+        if wait_read("feedback_debug_hit", lambda d: players_hp_ok(d, {0: 92, 1: 92}), 2.5) is None:
+            issues.append("feedback_debug_hit: debug damage did not take both players 100 -> 92")
+        if wait_hud("feedback_debug_expired", lambda hs: expired_ok(hs, 4), 3.5) is None:
+            issues.append("feedback_debug_expired: Debug floaters did not expire after about 1.1 s")
+
+        editor_call("pie_asc_health", {"health": 100})
+        if wait_read("feedback_enemy_setup", lambda d: players_hp_ok(d, {0: 100, 1: 100}), 2.0) is None:
+            issues.append("feedback_enemy_setup: players did not return to 100 health")
+
+        action("enemy", 1)
+
+        def enemy_hit_ok(data):
+            for group in data.values():
+                ps = {p["slot"]: p for p in group if "slot" in p}
+                es = [p for p in group if "enemy" in p and p.get("radius") is None]
+                if set(ps) != {0, 1} or len(es) != 1 or es[0]["landed"] < 1:
+                    return False
+                if sorted(round(ps[slot]["hp"], 1) for slot in (0, 1)) != [90, 100]:
+                    return False
+            return True
+
+        if wait_hud("feedback_enemy", lambda hs: floater_ok(hs, 5, 10.0, 2), 9.0) is None:
+            issues.append("feedback_enemy: both clients did not receive exactly one EnemyMelee 10 floater")
+        if wait_read("feedback_enemy_hit", enemy_hit_ok, 3.0) is None:
+            issues.append("feedback_enemy_hit: ordinary enemy did not land a Jab (10) on a player")
+        if not stop_pie():
+            issues.append("feedback_session1: editor did not stop PIE and restore the map")
+        else:
+            # --- Session 2: Boss Quake hits both staged players for 16 each ---
+            _skill_pie_start(editor_call, samples)
+            if wait_hud("feedback_boss_hud_baseline", lambda hs: all(
+                    h["hit_feedback_count"] == 0 and h["hit_feedback_total"] == 0 for h in hs.values()), 4.0) is None:
+                issues.append("feedback_boss_hud_baseline: HUD did not reset hit feedback for the second PIE session")
+            action("boss", 0)
+
+            def boss_hit_ok(data):
+                for group in data.values():
+                    ps = {p["slot"]: p for p in group if "slot" in p}
+                    bs = [p for p in group if "enemy" in p and p.get("radius") is not None]
+                    if set(ps) != {0, 1} or len(bs) != 1 or bs[0]["landed"] < 2:
+                        return False
+                    if any(abs(ps[slot]["hp"] - 84.0) > 0.01 for slot in (0, 1)):
+                        return False
+                return True
+
+            if wait_hud("feedback_boss", lambda hs: floater_ok(hs, 2, 16.0, 3), 9.0) is None:
+                issues.append("feedback_boss: both clients did not receive two BossAttack 16 floaters (total 2)")
+            if wait_read("feedback_boss_hit", boss_hit_ok, 3.0) is None:
+                issues.append("feedback_boss_hit: Boss Quake did not hit both staged players for 16 (100 -> 84)")
+            if wait_hud("feedback_boss_expired", lambda hs: expired_ok(hs, 2), 3.5) is None:
+                issues.append("feedback_boss_expired: BossAttack floaters did not expire after about 1.1 s")
+    except Exception as exc:
+        issues.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        restored_status = editor_call("status", "")
+        while time.monotonic() < deadline:
+            restored_status = editor_call("status", "")
+            if not restored_status["playing"] and restored_status["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored_status["map"]}
+
+
+def test_ultimate(editor_call):
+    """D12-09/D11-02: seat R ultimates backed by Ember Energy (0..100, replicated, cleared on respawn): basic attack +10, skill hit +15, Ember Echo +10, cap at 100, insufficient energy/dead/cooldown rejections; HUD energy bars, EN x/100 and [R] names/cost/cooldown/ready fields; key_r invokes Ember Requiem (100 energy, 12 s cooldown, 40 damage + 6 s Ember Mark on enemies within 500 cm, +40 stamina and 4 s Ember Ward to seated players within 700 cm, Kind 4 FX with 112 instances and PlayerUltimate Kind 5 floaters) and the ultimate action invokes Cinder Cataclysm (100 energy, 10 s cooldown, 60 marked x1.5=90 damage in a 700 cm +-80 cone, consumes the mark and triggers Ember Echo +10 stamina/+10 energy, Kind 5 FX with 46 instances and Kind 5 90 floaters)."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+    all_skill_casts, second_casts, ultimate_casts = [0, 0], [0, 0], [0, 0]
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def players_of(group):
+        return {p["slot"]: p for p in group if "slot" in p}
+
+    def boss_of(group):
+        found = [p for p in group if p.get("radius") is not None]
+        return found[0] if len(found) == 1 else None
+
+    def cues_ok(p):
+        # Server worlds never play cosmetic cues. skills counts every skill cue (E/Q/R), skills2 Q only, ultimates R only.
+        return (all(p[s].get("skills") == (0 if p[s]["server"] else all_skill_casts[s] + second_casts[s])
+                    and p[s].get("skills2", 0) == (0 if p[s]["server"] else second_casts[s])
+                    and p[s].get("ultimates", 0) == (0 if p[s]["server"] else ultimate_casts[s])
+                    for s in (0, 1)))
+
+    def wait_state(label, predicate, timeout=6.0, kind="players"):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3:
+                for group in data.values():
+                    players = players_of(group)
+                    if set(players) != {0, 1}:
+                        break
+                    if kind == "boss":
+                        entity = boss_of(group)
+                        if entity is None or not predicate(entity, players):
+                            break
+                    elif not predicate(players):
+                        break
+                else:
+                    return data
+            time.sleep(0.1)
+        return None
+
+    def wait_hud(label, predicate, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = editor_call("pie_hud", {})
+            samples[label] = data
+            flat = [row for group in data.values() for row in group]
+            if len(flat) == 2 and {row["local_slot"] for row in flat} == {0, 1}:
+                by_slot = {row["local_slot"]: row for row in flat}
+                if predicate(by_slot):
+                    return by_slot
+            time.sleep(0.05)
+        return None
+
+    def wait_skill_fx(label, slot, kind, instances, timeout=1.6):
+        """Capture the short 0.35 s client-only ultimate cue (Kind + instance count) before it auto-clears."""
+        deadline = time.monotonic() + timeout
+        max_fx = {}
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3:
+                clients, bad = 0, False
+                for world, group in data.items():
+                    players = players_of(group)
+                    if set(players) != {0, 1}:
+                        bad = True
+                        break
+                    row = players[slot]
+                    if row["server"]:
+                        if row.get("fx", 0) != 0 or row.get("ultimates", 0) != 0:
+                            bad = True
+                            break
+                        continue
+                    clients += 1
+                    if row.get("fx_kind") == kind and row.get("ultimates") == ultimate_casts[slot]:
+                        max_fx[world] = max(max_fx.get(world, 0), row.get("fx", 0))
+                if not bad and clients == 2 and len(max_fx) == 2 and all(v == instances for v in max_fx.values()):
+                    samples[label + "_instances"] = max_fx
+                    return True
+            time.sleep(0.04)
+        samples[label + "_instances"] = max_fx
+        return False
+
+    try:
+        _skill_pie_start(editor_call, samples)
+        rows = _respawn_rows(editor_call("pie_snapshot", {}))
+        samples["ability_counts"] = {world: {pid: entry["ability_count"] for pid, entry in row.items()}
+                                     for world, row in rows.items()}
+        if not _asc_ready(rows):
+            issues.append("abilities: seated players did not bind the ASC with all 4 granted abilities on every world")
+        if wait_state("baseline", lambda p: p[0]["hp"] == 100 and p[1]["hp"] == 100
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and p[0]["ember_energy"] == 0 and p[1]["ember_energy"] == 0
+                      and p[0]["ember_energy_max"] == 100 and p[1]["ember_energy_max"] == 100
+                      and not p[0]["dead"] and not p[1]["dead"] and cues_ok(p), timeout=4.0) is None:
+            issues.append("baseline: seated players did not start at 100 health/stamina with 0/100 Ember Energy")
+        if wait_hud("hud_baseline", lambda hs: hs[0]["local_ember_energy"] == 0 and hs[1]["local_ember_energy"] == 0
+                    and hs[0]["local_max_ember_energy"] == 100 and hs[1]["local_max_ember_energy"] == 100
+                    and hs[0]["teammate_ember_energy"] == 0 and hs[1]["teammate_ember_energy"] == 0
+                    and hs[0]["teammate_max_ember_energy"] == 100 and hs[1]["teammate_max_ember_energy"] == 100
+                    and hs[0]["local_ultimate_name"] == "Ember Requiem"
+                    and hs[1]["local_ultimate_name"] == "Cinder Cataclysm"
+                    and hs[0]["local_ultimate_cost"] == 100 and hs[1]["local_ultimate_cost"] == 100
+                    and hs[0]["local_ultimate_cooldown"] == 0 and hs[1]["local_ultimate_cooldown"] == 0
+                    and hs[0]["local_ultimate_ready"] is False and hs[1]["local_ultimate_ready"] is False,
+                    timeout=4.0) is None:
+            issues.append("hud_baseline: HUD did not show 0/100 Ember Energy, seat ultimate names/cost/cooldown or not-ready state")
+
+        # --- 1. Ember Energy replication and auto-respawn clear (no enemies yet) ---
+        probe = editor_call("pie_asc_energy", {"energy": 75, "slot": 0})
+        samples["energy_probe_pre_death_0"] = probe
+        if not isinstance(probe, list) or len(probe) != 1 or abs(probe[0].get("ember_energy", -1) - 75) > 0.01:
+            issues.append("energy_probe_pre_death_0: pie_asc_energy did not set seat 0 Ember Energy to 75")
+        probe = editor_call("pie_asc_energy", {"energy": 80, "slot": 1})
+        samples["energy_probe_pre_death_1"] = probe
+        if not isinstance(probe, list) or len(probe) != 1 or abs(probe[0].get("ember_energy", -1) - 80) > 0.01:
+            issues.append("energy_probe_pre_death_1: pie_asc_energy did not set seat 1 Ember Energy to 80")
+        if wait_state("pre_death_energy", lambda p: abs(p[0]["ember_energy"] - 75) < 0.01
+                      and abs(p[1]["ember_energy"] - 80) < 0.01, timeout=3.0) is None:
+            issues.append("pre_death_energy: 75/80 Ember Energy did not replicate")
+        if wait_hud("hud_pre_death_energy", lambda hs: abs(hs[0]["local_ember_energy"] - 75) < 0.1
+                    and abs(hs[1]["local_ember_energy"] - 80) < 0.1
+                    and abs(hs[0]["teammate_ember_energy"] - 80) < 0.1
+                    and abs(hs[1]["teammate_ember_energy"] - 75) < 0.1
+                    and hs[0]["local_ultimate_ready"] is False and hs[1]["local_ultimate_ready"] is False,
+                    timeout=3.0) is None:
+            issues.append("hud_pre_death_energy: HUD did not show the replicated 75/80 Ember Energy as not ready")
+        editor_call("pie_asc_damage", {"amount": 200})
+        if wait_state("energy_dead", lambda p: p[0]["dead"] is True and p[1]["dead"] is True
+                      and p[0]["hp"] == 0 and p[1]["hp"] == 0
+                      and abs(p[0]["ember_energy"] - 75) < 0.01 and abs(p[1]["ember_energy"] - 80) < 0.01,
+                      timeout=3.0) is None:
+            issues.append("energy_dead: both seated players did not die with their Ember Energy still at 75/80")
+        action("ultimate", 0)
+        action("ultimate", 1)
+        time.sleep(0.45)
+        dead_reject = action("read", 0)
+        samples["dead_ultimate_reject"] = dead_reject
+        for group in dead_reject.values():
+            players = players_of(group)
+            if (set(players) != {0, 1} or players[0]["dead"] is not True or players[1]["dead"] is not True
+                    or players[0]["hp"] != 0 or players[1]["hp"] != 0
+                    or abs(players[0]["ember_energy"] - 75) > 0.01 or abs(players[1]["ember_energy"] - 80) > 0.01
+                    or not cues_ok(players)):
+                issues.append("dead_ultimate_reject: R ultimate while dead changed energy/health or sent a cue")
+                break
+        if wait_hud("hud_dead_ultimate_reject", lambda hs: all(h["local_ultimate_ready"] is False
+                    and h["local_ultimate_cooldown"] == 0 for h in hs.values()), timeout=2.0) is None:
+            issues.append("hud_dead_ultimate_reject: HUD showed an ultimate-ready or cooldown state while dead")
+        death_time = time.monotonic()
+        respawned = wait_state("energy_auto_respawn", lambda p: p[0]["dead"] is False and p[1]["dead"] is False
+                               and p[0]["hp"] == 100 and p[1]["hp"] == 100
+                               and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                               and abs(p[0]["ember_energy"]) < 0.01 and abs(p[1]["ember_energy"]) < 0.01, timeout=9.0)
+        samples["energy_auto_respawn_seconds"] = time.monotonic() - death_time
+        if respawned is None:
+            issues.append("energy_auto_respawn: automatic respawn did not restore 100 health/stamina and clear Ember Energy to 0")
+        elif wait_hud("hud_energy_auto_respawn", lambda hs: all(
+                abs(h["local_ember_energy"]) < 0.01 and abs(h["teammate_ember_energy"]) < 0.01
+                and h["local_ultimate_ready"] is False and h["local_ultimate_cooldown"] == 0
+                for h in hs.values()), timeout=3.0) is None:
+            issues.append("hud_energy_auto_respawn: HUD did not show cleared Ember Energy/not-ready ultimate after auto respawn")
+
+        # --- 2. Boss session: natural energy accrual, rejections, Ember Requiem and Cinder Cataclysm ---
+        action("boss", 0)
+        opening = wait_state("boss_opening", lambda b, p: b["hp"] == 240 and b["broken"] is False
+                             and b["action"] in ("Quake", "Cleave") and b["seconds"] > 0
+                             and b["ember_mark"] is False
+                             and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                             and p[0]["ember_energy"] == 0 and p[1]["ember_energy"] == 0,
+                             timeout=5.0, kind="boss")
+        if opening is None:
+            issues.append("boss_opening: Boss did not start at 240 health with a fresh warning and 0/100 Ember Energy")
+            raise RuntimeError("Boss fixture unavailable for the ultimate session")
+
+        action("attack", 0)
+        if wait_state("basic_boss", lambda b, p: b["hp"] == 220 and b["broken"] is False
+                      and p[0]["stamina"] == 100 and p[1]["stamina"] == 100
+                      and abs(p[0]["ember_energy"] - 10) < 0.01 and p[1]["ember_energy"] == 0
+                      and cues_ok(p), timeout=3.0, kind="boss") is None:
+            issues.append("basic_boss: basic attack on the Boss did not deal 20 (240->220) or charge 10 Ember Energy to seat 0 only")
+        if wait_hud("hud_basic_boss", lambda hs: abs(hs[0]["local_ember_energy"] - 10) < 0.1
+                    and abs(hs[1]["teammate_ember_energy"] - 10) < 0.1
+                    and hs[0]["local_ultimate_ready"] is False and hs[1]["local_ultimate_ready"] is False
+                    and hs[0]["local_ultimate_cooldown"] == 0, timeout=3.0) is None:
+            issues.append("hud_basic_boss: HUD did not show seat 0's 10 Ember Energy on both clients")
+
+        all_skill_casts[0] += 1
+        action("skill", 0)
+        if wait_state("nova_boss", lambda b, p: b["hp"] == 190 and b["broken"] is False
+                      and b["ember_mark"] is True and 3.0 < b["ember_mark_seconds"] <= 6.01
+                      and p[0]["stamina"] == 70 and p[1]["stamina"] == 100
+                      and abs(p[0]["ember_energy"] - 25) < 0.01 and p[1]["ember_energy"] == 0
+                      and cues_ok(p), timeout=3.0, kind="boss") is None:
+            issues.append("nova_boss: Ember Nova on the Boss did not deal 30 (220->190), spend 30 stamina, apply Ember Mark or charge 15 Ember Energy (10->25)")
+
+        action("ultimate", 0)
+        time.sleep(0.45)
+        rejected = action("read", 0)
+        samples["ultimate_reject_low_energy"] = rejected
+        for group in rejected.values():
+            b, p = boss_of(group), players_of(group)
+            if (b is None or set(p) != {0, 1} or b["hp"] != 190 or not b["ember_mark"]
+                    or p[0]["stamina"] != 70 or abs(p[0]["ember_energy"] - 25) > 0.01 or not cues_ok(p)):
+                issues.append("ultimate_reject_low_energy: R ultimate at 25/100 Ember Energy changed Boss/seat state or sent a cue")
+                break
+        if wait_hud("hud_ultimate_reject_low_energy", lambda hs: all(
+                h["local_ultimate_ready"] is False and h["local_ultimate_cooldown"] == 0 for h in hs.values())
+                and abs(hs[0]["local_ember_energy"] - 25) < 0.1, timeout=2.0) is None:
+            issues.append("hud_ultimate_reject_low_energy: HUD did not keep the ultimate not-ready with 25 energy and no cooldown")
+
+        cap = editor_call("pie_asc_energy", {"energy": 150, "slot": 0})
+        samples["energy_cap_probe"] = cap
+        if (not isinstance(cap, list) or len(cap) != 1 or cap[0].get("slot") != 0
+                or abs(cap[0].get("ember_energy", -1) - 100) > 0.01
+                or abs(cap[0].get("max_ember_energy", -1) - 100) > 0.01):
+            issues.append("energy_cap_probe: pie_asc_energy 150 on seat 0 was not clamped to MaxEmberEnergy 100")
+        cap1 = editor_call("pie_asc_energy", {"energy": 100, "slot": 1})
+        samples["energy_ready_probe_1"] = cap1
+        if not isinstance(cap1, list) or len(cap1) != 1 or abs(cap1[0].get("ember_energy", -1) - 100) > 0.01:
+            issues.append("energy_ready_probe_1: pie_asc_energy did not set seat 1 Ember Energy to 100")
+        if wait_state("energy_ready", lambda b, p: b["hp"] == 190 and b["broken"] is False
+                      and abs(p[0]["ember_energy"] - 100) < 0.01 and abs(p[1]["ember_energy"] - 100) < 0.01
+                      and p[0]["stamina"] == 70 and p[1]["stamina"] == 100, timeout=3.0, kind="boss") is None:
+            issues.append("energy_ready: 100/100 Ember Energy did not replicate with the expected Boss/stamina state")
+        if wait_hud("hud_energy_ready", lambda hs: all(
+                abs(h["local_ember_energy"] - 100) < 0.1 and abs(h["teammate_ember_energy"] - 100) < 0.1
+                and h["local_ultimate_ready"] is True and h["local_ultimate_cooldown"] == 0 for h in hs.values()),
+                timeout=3.0) is None:
+            issues.append("hud_energy_ready: HUD did not show both ultimates ready at 100/100 Ember Energy")
+
+        editor_call("pie_asc_health", {"health": 100})
+        editor_call("pie_asc_stamina", {"stamina": 40, "slot": 0})
+        editor_call("pie_asc_stamina", {"stamina": 50, "slot": 1})
+        if wait_state("requiem_setup", lambda b, p: b["hp"] == 190 and b["broken"] is False
+                      and p[0]["stamina"] == 40 and p[1]["stamina"] == 50
+                      and abs(p[0]["ember_energy"] - 100) < 0.01 and abs(p[1]["ember_energy"] - 100) < 0.01
+                      and not p[0]["dead"] and not p[1]["dead"], timeout=3.0, kind="boss") is None:
+            issues.append("requiem_setup: 40/50 stamina or 100/100 Ember Energy setup did not replicate before Ember Requiem")
+
+        all_skill_casts[0] += 1
+        ultimate_casts[0] += 1
+        action("key_r", 0)
+        if not wait_skill_fx("requiem_fx", 0, 4, 112, timeout=1.6):
+            issues.append("requiem_fx: injected R key did not play the Ember Requiem cue (Kind 4, 112 ring instances on both clients, none on the server)")
+        if wait_hud("hud_requiem_float", lambda hs: all(
+                h["hit_feedback_last_kind"] == 5 and abs(h["hit_feedback_last_amount"] - 40.0) < 0.05
+                for h in hs.values()), timeout=2.0) is None:
+            issues.append("hud_requiem_float: both clients did not show the PlayerUltimate (kind 5) 40 damage floater for Ember Requiem")
+        if wait_state("requiem_state", lambda b, p: b["hp"] == 150 and b["broken"] is False
+                      and b["ember_mark"] is True and 3.0 < b["ember_mark_seconds"] <= 6.01
+                      and p[0]["stamina"] == 80 and p[1]["stamina"] == 90
+                      and abs(p[0]["ember_energy"]) < 0.01 and abs(p[1]["ember_energy"] - 100) < 0.01
+                      and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True
+                      and p[0]["ember_ward_seconds"] > 0 and p[1]["ember_ward_seconds"] > 0
+                      and cues_ok(p), timeout=3.0, kind="boss") is None:
+            issues.append("requiem_state: Ember Requiem did not deal 40 to the Boss (190->150), refresh Ember Mark 6 s, heal/ward both seats (+40 stamina 40/50 -> 80/90), spend only the caster's 100 Ember Energy (80/100 left) or count its cue")
+        if wait_hud("hud_requiem", lambda hs: 0.5 < hs[0]["local_ultimate_cooldown"] <= 12.01
+                    and not hs[0]["local_ultimate_ready"] and abs(hs[0]["local_ember_energy"]) < 0.1
+                    and abs(hs[0]["teammate_ember_energy"] - 100) < 0.1
+                    and hs[0]["local_ember_ward"] is True and hs[0]["teammate_ember_ward"] is True
+                    and abs(hs[0]["local_stamina"] - 80) < 0.1 and abs(hs[0]["teammate_stamina"] - 90) < 0.1
+                    and hs[1]["local_ultimate_cooldown"] == 0 and hs[1]["local_ultimate_ready"] is True
+                    and abs(hs[1]["local_ember_energy"] - 100) < 0.1 and abs(hs[1]["teammate_ember_energy"]) < 0.1
+                    and hs[1]["local_ember_ward"] is True and hs[1]["teammate_ember_ward"] is True
+                    and abs(hs[1]["local_stamina"] - 90) < 0.1 and abs(hs[1]["teammate_stamina"] - 80) < 0.1,
+                    timeout=3.0) is None:
+            issues.append("hud_requiem: HUD did not show the 12 s ultimate cooldown, caster at 0/100 and teammate at 100/100 Ember Energy, 80/90 stamina or Ember Ward on both seats")
+
+        all_skill_casts[1] += 1
+        ultimate_casts[1] += 1
+        action("ultimate", 1)
+        if not wait_skill_fx("cataclysm_fx", 1, 5, 46, timeout=1.6):
+            issues.append("cataclysm_fx: Cinder Cataclysm cue did not play Kind 5 with 46 cone instances on both clients (or leaked onto the server)")
+        if wait_hud("hud_cataclysm_float", lambda hs: all(
+                h["hit_feedback_last_kind"] == 5 and abs(h["hit_feedback_last_amount"] - 90.0) < 0.05
+                for h in hs.values()), timeout=2.0) is None:
+            issues.append("hud_cataclysm_float: both clients did not show the PlayerUltimate (kind 5) 90 damage resonance floater for Cinder Cataclysm")
+        if wait_state("cataclysm_state", lambda b, p: b["hp"] == 60 and b["ember_mark"] is False
+                      and b["ember_mark_seconds"] == 0
+                      and p[0]["stamina"] == 90 and p[1]["stamina"] == 100
+                      and abs(p[0]["ember_energy"] - 10) < 0.01 and abs(p[1]["ember_energy"] - 10) < 0.01
+                      and cues_ok(p), timeout=3.0, kind="boss") is None:
+            issues.append("cataclysm_state: marked Cinder Cataclysm did not deal 90 to the Boss (150->60), consume Ember Mark, trigger Ember Echo (+10 stamina 80/90 -> 90/100 and +10 Ember Energy to both seats) or spend 100 energy")
+        if wait_hud("hud_cataclysm", lambda hs: 0.5 < hs[1]["local_ultimate_cooldown"] <= 10.01
+                    and not hs[1]["local_ultimate_ready"] and abs(hs[1]["local_ember_energy"] - 10) < 0.1
+                    and abs(hs[1]["teammate_ember_energy"] - 10) < 0.1
+                    and abs(hs[1]["local_stamina"] - 100) < 0.1 and abs(hs[1]["teammate_stamina"] - 90) < 0.1
+                    and hs[0]["local_ultimate_cooldown"] > 0.0 and not hs[0]["local_ultimate_ready"]
+                    and abs(hs[0]["local_ember_energy"] - 10) < 0.1 and abs(hs[0]["teammate_ember_energy"] - 10) < 0.1
+                    and abs(hs[0]["local_stamina"] - 90) < 0.1 and abs(hs[0]["teammate_stamina"] - 100) < 0.1,
+                    timeout=3.0) is None:
+            issues.append("hud_cataclysm: HUD did not show the 10 s ultimate cooldown, 10/100 echo Ember Energy or 90/100 stamina on both seats")
+
+        # Full energy while the 10 s cooldown still runs: the R key must be rejected without spending energy.
+        refill = editor_call("pie_asc_energy", {"energy": 100, "slot": 1})
+        samples["energy_cooldown_probe_1"] = refill
+        if not isinstance(refill, list) or len(refill) != 1 or abs(refill[0].get("ember_energy", -1) - 100) > 0.01:
+            issues.append("energy_cooldown_probe_1: pie_asc_energy did not refill seat 1 to 100 while on cooldown")
+        if wait_state("cooldown_refill_state", lambda b, p: b["hp"] == 60 and b["ember_mark"] is False
+                      and p[0]["stamina"] == 90 and p[1]["stamina"] == 100
+                      and abs(p[0]["ember_energy"] - 10) < 0.01 and abs(p[1]["ember_energy"] - 100) < 0.01,
+                      timeout=3.0, kind="boss") is None:
+            issues.append("cooldown_refill_state: refilling seat 1 to 100 Ember Energy did not replicate next to the 10/100 energy and 90/100 stamina state")
+        action("key_r", 1)
+        time.sleep(0.45)
+        cd_reject = action("read", 0)
+        samples["ultimate_reject_cooldown"] = cd_reject
+        for group in cd_reject.values():
+            b, p = boss_of(group), players_of(group)
+            if (b is None or set(p) != {0, 1} or b["hp"] != 60
+                    or p[0]["stamina"] != 90 or p[1]["stamina"] != 100
+                    or abs(p[0]["ember_energy"] - 10) > 0.01 or abs(p[1]["ember_energy"] - 100) > 0.01
+                    or not cues_ok(p)):
+                issues.append("ultimate_reject_cooldown: R key at full 100 Ember Energy during the 10 s cooldown changed energy/Boss state or sent a cue")
+                break
+        if wait_hud("hud_ultimate_reject_cooldown", lambda hs: hs[1]["local_ultimate_cooldown"] > 0.0
+                    and hs[1]["local_ultimate_ready"] is False and abs(hs[1]["local_ember_energy"] - 100) < 0.1
+                    and hs[0]["local_ultimate_ready"] is False and hs[0]["local_ultimate_cooldown"] > 0.0,
+                    timeout=2.0) is None:
+            issues.append("hud_ultimate_reject_cooldown: HUD did not show seat 1 at 100 energy but not ready while its ultimate cooldown runs")
+    except Exception as exc:
+        issues.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        restored_status = editor_call("status", "")
+        while time.monotonic() < deadline:
+            restored_status = editor_call("status", "")
+            if not restored_status["playing"] and restored_status["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored_status["map"]}
 
 
 def test_rounds(editor_call):
@@ -1072,8 +2845,11 @@ def _respawn_rows(worlds):
     return result
 
 
+_EXPECTED_PLAYER_ABILITY_COUNT = 4  # Strike (test/legacy starter) + seat skill (Ember Nova / Cinder Lance) + seat second skill (Ember Mend / Cinder Flare) + seat ultimate (Ember Requiem / Cinder Cataclysm)
+
+
 def _asc_ready(rows):
-    """True when every player in every world has the bound ASC and the single replicated strike ability."""
+    """True when every player in every world has the bound ASC and the granted abilities."""
     if len(rows) != 3 or any(len(row) != 2 for row in rows.values()):
         return False
     for row in rows.values():
@@ -1083,11 +2859,11 @@ def _asc_ready(rows):
                     and entry["asc_avatar"] == entry["pawn_path"]
                     and entry["callback_bind_count"] == 1):
                 return False
-            # The strike ability is ServerOnly: replicated to the owning client, not to simulated proxies.
+            # ServerOnly abilities replicate to the owning client, not to simulated proxies.
             if "ROLE_SIMULATED_PROXY" in entry["role"]:
-                if entry["ability_count"] not in (0, 1):
+                if entry["ability_count"] not in (0, _EXPECTED_PLAYER_ABILITY_COUNT):
                     return False
-            elif entry["ability_count"] != 1:
+            elif entry["ability_count"] != _EXPECTED_PLAYER_ABILITY_COUNT:
                 return False
     return True
 
@@ -1153,9 +2929,9 @@ def _respawn_round_issues(previous, rows, report, label):
                 if not entry["has_connection"]:
                     issues.append(f"{label}: {world}: player {pid} owning PlayerController has no net connection")
             if simulated:
-                if entry["ability_count"] not in (0, 1):
+                if entry["ability_count"] not in (0, _EXPECTED_PLAYER_ABILITY_COUNT):
                     issues.append(f"{label}: {world}: player {pid} granted ability count {entry['ability_count']}")
-            elif entry["ability_count"] != 1:
+            elif entry["ability_count"] != _EXPECTED_PLAYER_ABILITY_COUNT:
                 issues.append(f"{label}: {world}: player {pid} granted ability count {entry['ability_count']}")
             if entry["callback_bind_count"] != 1:
                 issues.append(f"{label}: {world}: player {pid} ability callback bind count {entry['callback_bind_count']}")

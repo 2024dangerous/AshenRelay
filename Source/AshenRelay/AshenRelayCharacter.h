@@ -13,6 +13,7 @@ class UCameraComponent;
 class UInputAction;
 class UAbilitySystemComponent;
 class UAnimSequence;
+class UInstancedStaticMeshComponent;
 struct FInputActionValue;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogTemplateCharacter, Log, All);
@@ -42,6 +43,19 @@ class AAshenRelayCharacter : public ACharacter, public IAbilitySystemInterface
 	void RequestBasicAttack();
 	UFUNCTION(Server, Reliable)
 	void ServerBasicAttack();
+	void RequestSkill();
+	UFUNCTION(Server, Reliable)
+	void ServerSkill();
+	void RequestSkill2();
+	UFUNCTION(Server, Reliable)
+	void ServerSkill2();
+public:
+	void RequestUltimate();
+	UFUNCTION(Server, Reliable)
+	void ServerUltimate();
+private:
+	void PlaySkillCue(uint8 Kind);
+	void BuildSkillFx(uint8 Kind);
 	bool CanPerformGroundAction() const;
 	void UpdateAttackWindow();
 	void BeginSwing(uint8 Step);
@@ -58,6 +72,16 @@ class AAshenRelayCharacter : public ACharacter, public IAbilitySystemInterface
 	uint8 ComboStep = 0;
 	bool bBufferedAttack = false;
 	TWeakObjectPtr<UAbilitySystemComponent> ComboASC;
+	UPROPERTY(EditDefaultsOnly, Category="Combat")
+	TArray<TObjectPtr<UAnimSequence>> SkillClips;
+	UPROPERTY(VisibleAnywhere, Category="Combat")
+	TObjectPtr<UInstancedStaticMeshComponent> SkillFx;
+	double SkillFxUntil = -1.0;
+	int32 PlayedSkills = 0;
+	int32 PlayedSkill2 = 0;
+	int32 PlayedUltimates = 0;
+	/** D11-02 probe: last BuildSkillFx kind executed on this world (cosmetic outline shape selector). */
+	int32 LastSkillFxKind = -1;
 
 	// Server-only, per avatar. One damage attempt per ASC per swing.
 	TSet<TWeakObjectPtr<UAbilitySystemComponent>> SwingTargets;
@@ -125,6 +149,21 @@ public:
 	int32 GetProbeAttackClips() const { return PlayedAttacks; }
 	UFUNCTION(BlueprintPure, Category="Probe")
 	int32 GetProbeHitClips() const { return PlayedHits; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSkillCasts() const { return PlayedSkills; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSkill2Casts() const { return PlayedSkill2; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeUltimateCasts() const { return PlayedUltimates; }
+	/** D11-02 probe: current ground-FX instance count (0 when the short 0.35 s cue finished). */
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSkillFxInstances() const;
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSkillFxKind() const { return LastSkillFxKind; }
+
+	/** D12-01: server -> all clients cosmetic cue (skill animation + short-lived local ground FX). */
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastSkill(uint8 Kind);
 
 private:
 	double ProbeMoveUntil = 0.0;

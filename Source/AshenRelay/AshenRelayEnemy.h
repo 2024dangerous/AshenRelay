@@ -46,6 +46,14 @@ public:
 	int32 GetEnemyCueCount() const { return CueCount; }
 	/** Damage scaling applied by melee hits; Boss returns >1 while Broken. */
 	virtual float GetIncomingDamageMultiplier() const { return 1.f; }
+	/** D12-02 Ember Mark: applied by Ember Nova; Cinder Lance resonates with a marked target and consumes the mark. */
+	void ApplyEmberMark(float Duration);
+	bool ConsumeEmberMark();
+	void ClearEmberMark();
+	UFUNCTION(BlueprintPure, Category="Enemy")
+	bool IsEmberMarked() const;
+	UFUNCTION(BlueprintPure, Category="Enemy")
+	float GetEmberMarkSeconds() const;
 
 protected:
 	UPROPERTY(VisibleAnywhere)
@@ -60,6 +68,12 @@ protected:
 	bool bEnraged = false;
 	UPROPERTY(Replicated)
 	int32 LandedHits = 0;
+	/** D12-02: replicated Ember Mark flag and client-visible expiry on the synchronized server clock. */
+	UPROPERTY(Replicated)
+	bool bEmberMarked = false;
+	UPROPERTY(Replicated)
+	double EmberMarkUntil = 0.0;
+	double EmberMarkEnd = 0.0;
 	UPROPERTY()
 	TMap<ERelayEnemyAction, TObjectPtr<UAnimSequence>> Clips;
 	int32 CueCount = 0;

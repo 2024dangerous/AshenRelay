@@ -8,11 +8,13 @@
 #include "AshenRelayGameMode.h"
 #include "AshenRelayGameplayEffects.h"
 #include "AshenRelayGameplayTags.h"
+#include "AshenRelaySkillAbilities.h"
 #include "AshenRelayStrikeAbility.h"
 #include "AbilitySystemComponent.h"
 #include "Abilities/GameplayAbility.h"
 #include "Abilities/GameplayAbilityTypes.h"
 #include "Engine/World.h"
+#include "GameFramework/GameStateBase.h"
 #include "GameplayEffect.h"
 #include "GameplayAbilitySpec.h"
 #include "GameFramework/Pawn.h"
@@ -36,6 +38,12 @@ AAshenRelayPlayerState::AAshenRelayPlayerState()
 
 	// Native default keeps the C++-only case working; the PlayerState Blueprint may override it.
 	StartupAbilityClass = UAshenRelayStrikeAbility::StaticClass();
+	Slot0SkillAbilityClass = UAshenRelayEmberNovaAbility::StaticClass();
+	Slot1SkillAbilityClass = UAshenRelayCinderLanceAbility::StaticClass();
+	Slot0SecondSkillAbilityClass = UAshenRelayEmberMendAbility::StaticClass();
+	Slot1SecondSkillAbilityClass = UAshenRelayCinderFlareAbility::StaticClass();
+	Slot0UltimateAbilityClass = UAshenRelayEmberRequiemAbility::StaticClass();
+	Slot1UltimateAbilityClass = UAshenRelayCinderCataclysmAbility::StaticClass();
 }
 
 void AAshenRelayPlayerState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -47,6 +55,14 @@ void AAshenRelayPlayerState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty
 
 	// Death is part of the replicated result every client must observe (health 0 + State.Dead tag + dead flag).
 	DOREPLIFETIME(AAshenRelayPlayerState, bIsDead);
+
+	// D10-01: login state and account display name; the client shows/hides the login panel from these.
+	DOREPLIFETIME(AAshenRelayPlayerState, bLoggedIn);
+	DOREPLIFETIME(AAshenRelayPlayerState, AccountName);
+
+	// D12-07: Ember Ward state replicated to all clients so both HUDs can show the shield and remaining time.
+	DOREPLIFETIME(AAshenRelayPlayerState, bEmberWardActive);
+	DOREPLIFETIME(AAshenRelayPlayerState, EmberWardUntil);
 }
 
 UAbilitySystemComponent* AAshenRelayPlayerState::GetAbilitySystemComponent() const
@@ -96,6 +112,20 @@ void AAshenRelayPlayerState::SetPlayerSlot(int32 NewSlot)
 
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][SetPlayerSlot] World=%s PlayerState=%s PlayerId=%d PlayerSlot=%d"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), GetPlayerId(), PlayerSlot);
+}
+
+void AAshenRelayPlayerState::SetAccountForServer(const FString& InAccountId, const FString& InAccountName)
+{
+	if (!HasAuthority() || InAccountId.IsEmpty())
+	{
+		return;
+	}
+	AccountId = InAccountId;
+	AccountName = InAccountName;
+	bLoggedIn = true;
+	ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("[Login][Bound] World=%s PlayerState=%s PlayerId=%d PlayerSlot=%d Account=%s"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), GetPlayerId(), PlayerSlot, *AccountName);
 }
 
 void AAshenRelayPlayerState::OnRep_PlayerSlot()
@@ -295,17 +325,21 @@ void AAshenRelayPlayerState::PrepareForRespawn(APawn* OldPawn)
 
 	// 3. Clear the replicated dead flag and the movement lock; removing the death effect above clears State.Dead.
 	SetDeadState(false);
+	// D12-07: Ember Ward has Effect.Respawn.Clear and is removed above; also clear its replicated HUD state.
+	ClearEmberWard();
 
 	// 4. Restore resources after persistent effects were kept and temporary max-resource buffs were removed.
 	AttributeSet->SetIncomingDamage(0.f);
 	AttributeSet->SetHealth(AttributeSet->GetMaxHealth());
 	AttributeSet->SetStamina(AttributeSet->GetMaxStamina());
+	// D12-09: Ember Energy is a temporary combat resource; respawn clears it together with other temp state.
+	AttributeSet->SetEmberEnergy(0.f);
 
-	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][PrepareForRespawn][End] World=%s PlayerId=%d PlayerSlot=%d Dead=%d DeadTag=%d TempTags=%d Abilities=%d ActiveEffects=%d RemovedEffects=%d KeptEffects=%d CooldownRemaining=%.2f Health=%.1f MaxHealth=%.1f Stamina=%.1f MaxStamina=%.1f GrantCount=%d BindCount=%d ActivationCount=%d"),
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][PrepareForRespawn][End] World=%s PlayerId=%d PlayerSlot=%d Dead=%d DeadTag=%d TempTags=%d Abilities=%d ActiveEffects=%d RemovedEffects=%d KeptEffects=%d CooldownRemaining=%.2f Health=%.1f MaxHealth=%.1f Stamina=%.1f MaxStamina=%.1f EmberEnergy=%.1f GrantCount=%d BindCount=%d ActivationCount=%d"),
 		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, bIsDead ? 1 : 0, HasDeadTag() ? 1 : 0,
 		GetTemporaryStateTagCount(), GetGrantedAbilityCount(), GetActiveEffectCount(), RemovedEffects, KeptEffects,
 		GetStrikeCooldownRemaining(), AttributeSet->GetHealth(), AttributeSet->GetMaxHealth(),
-		AttributeSet->GetStamina(), AttributeSet->GetMaxStamina(),
+		AttributeSet->GetStamina(), AttributeSet->GetMaxStamina(), AttributeSet->GetEmberEnergy(),
 		StartupGrantCount, AbilityCallbackBindCount, AbilityActivatedCallbackCount);
 
 	LogAbilitySystemState(TEXT("PrepareForRespawn"));
@@ -314,6 +348,56 @@ void AAshenRelayPlayerState::PrepareForRespawn(APawn* OldPawn)
 bool AAshenRelayPlayerState::HasDeadTag() const
 {
 	return AbilitySystemComponent && AbilitySystemComponent->HasMatchingGameplayTag(AshenRelayGameplayTags::State_Dead);
+}
+
+void AAshenRelayPlayerState::ApplyEmberWard(float Duration)
+{
+	UWorld* World = GetWorld();
+	if (!HasAuthority() || !World || !FMath::IsFinite(Duration) || Duration <= 0.f)
+	{
+		return;
+	}
+	const AGameStateBase* GS = World->GetGameState();
+	const double ServerNow = GS ? GS->GetServerWorldTimeSeconds() : World->GetTimeSeconds();
+	bEmberWardActive = true;
+	EmberWardUntil = ServerNow + Duration;
+	ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][EmberWard][Applied] World=%s PlayerSlot=%d Duration=%.2f Until=%.2f"),
+		*GetPathNameSafe(World), PlayerSlot, Duration, EmberWardUntil);
+}
+
+void AAshenRelayPlayerState::ClearEmberWard()
+{
+	if (!HasAuthority() || !bEmberWardActive)
+	{
+		return;
+	}
+	bEmberWardActive = false;
+	EmberWardUntil = 0.0;
+	ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][EmberWard][Cleared] World=%s PlayerSlot=%d"),
+		*GetPathNameSafe(GetWorld()), PlayerSlot);
+}
+
+float AAshenRelayPlayerState::GetEmberWardSeconds() const
+{
+	if (!bEmberWardActive)
+	{
+		return 0.f;
+	}
+	const UWorld* World = GetWorld();
+	if (!World)
+	{
+		return 0.f;
+	}
+	const AGameStateBase* GS = World->GetGameState();
+	const double Now = GS ? GS->GetServerWorldTimeSeconds() : World->GetTimeSeconds();
+	return FMath::Max(0.f, float(EmberWardUntil - Now));
+}
+
+bool AAshenRelayPlayerState::IsEmberWardActive() const
+{
+	return bEmberWardActive && GetEmberWardSeconds() > 0.f;
 }
 
 int32 AAshenRelayPlayerState::GetTemporaryStateTagCount() const
@@ -358,6 +442,316 @@ float AAshenRelayPlayerState::GetStrikeCooldownRemaining() const
 	return FMath::Max(0.f, MaxRemaining);
 }
 
+FString AAshenRelayPlayerState::GetSkillName() const
+{
+	if (PlayerSlot == 0)
+	{
+		return TEXT("Ember Nova");
+	}
+	if (PlayerSlot == 1)
+	{
+		return TEXT("Cinder Lance");
+	}
+	return FString();
+}
+
+float AAshenRelayPlayerState::GetSkillStaminaCost() const
+{
+	if (PlayerSlot == 0)
+	{
+		return 30.f;
+	}
+	if (PlayerSlot == 1)
+	{
+		return 25.f;
+	}
+	return 0.f;
+}
+
+TSubclassOf<UGameplayAbility> AAshenRelayPlayerState::GetSkillAbilityClass() const
+{
+	if (PlayerSlot == 0)
+	{
+		return Slot0SkillAbilityClass ? Slot0SkillAbilityClass : TSubclassOf<UGameplayAbility>(UAshenRelayEmberNovaAbility::StaticClass());
+	}
+	if (PlayerSlot == 1)
+	{
+		return Slot1SkillAbilityClass ? Slot1SkillAbilityClass : TSubclassOf<UGameplayAbility>(UAshenRelayCinderLanceAbility::StaticClass());
+	}
+	return nullptr;
+}
+
+float AAshenRelayPlayerState::GetSkillCooldownRemaining() const
+{
+	if (!AbilitySystemComponent)
+	{
+		return 0.f;
+	}
+
+	FGameplayTagContainer CooldownTags;
+	if (PlayerSlot == 0)
+	{
+		CooldownTags.AddTag(AshenRelayGameplayTags::Cooldown_Nova);
+	}
+	else if (PlayerSlot == 1)
+	{
+		CooldownTags.AddTag(AshenRelayGameplayTags::Cooldown_Lance);
+	}
+	else
+	{
+		return 0.f;
+	}
+
+	const FGameplayEffectQuery Query = FGameplayEffectQuery::MakeQuery_MatchAnyOwningTags(CooldownTags);
+	TArray<float> RemainingTimes = AbilitySystemComponent->GetActiveEffectsTimeRemaining(Query);
+	float MaxRemaining = 0.f;
+	for (const float Remaining : RemainingTimes)
+	{
+		MaxRemaining = FMath::Max(MaxRemaining, Remaining);
+	}
+	return FMath::Max(0.f, MaxRemaining);
+}
+
+bool AAshenRelayPlayerState::IsSkillReady() const
+{
+	return (PlayerSlot == 0 || PlayerSlot == 1) && !IsDead()
+		&& GetSkillCooldownRemaining() <= 0.f
+		&& GetStaminaValue() + KINDA_SMALL_NUMBER >= GetSkillStaminaCost();
+}
+
+bool AAshenRelayPlayerState::TryActivateSkillForServer()
+{
+	if (!HasAuthority() || !AbilitySystemComponent)
+	{
+		return false;
+	}
+
+	const TSubclassOf<UGameplayAbility> SkillClass = GetSkillAbilityClass();
+	if (!SkillClass)
+	{
+		return false;
+	}
+
+	const FGameplayAbilitySpec* Spec = AbilitySystemComponent->FindAbilitySpecFromClass(SkillClass);
+	if (!Spec)
+	{
+		UE_LOG(LogAshenRelay, Warning, TEXT("[PIE Net][AAshenRelayPlayerState][ActivateSkill][MissingSpec] World=%s PlayerId=%d PlayerSlot=%d Ability=%s"),
+			*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(SkillClass.Get()));
+		return false;
+	}
+
+	const bool bActivated = AbilitySystemComponent->InternalTryActivateAbility(Spec->Handle, FPredictionKey(), nullptr, nullptr, nullptr);
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][ActivateSkill] World=%s PlayerId=%d PlayerSlot=%d Ability=%s Result=%d Stamina=%.1f CooldownRemaining=%.2f"),
+		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(SkillClass.Get()), bActivated ? 1 : 0,
+		GetStaminaValue(), GetSkillCooldownRemaining());
+	return bActivated;
+}
+
+TSubclassOf<UGameplayAbility> AAshenRelayPlayerState::GetSecondSkillAbilityClass() const
+{
+	if (PlayerSlot == 0)
+	{
+		return Slot0SecondSkillAbilityClass
+			? Slot0SecondSkillAbilityClass
+			: TSubclassOf<UGameplayAbility>(UAshenRelayEmberMendAbility::StaticClass());
+	}
+	if (PlayerSlot == 1)
+	{
+		return Slot1SecondSkillAbilityClass
+			? Slot1SecondSkillAbilityClass
+			: TSubclassOf<UGameplayAbility>(UAshenRelayCinderFlareAbility::StaticClass());
+	}
+	return nullptr;
+}
+
+FString AAshenRelayPlayerState::GetSecondSkillName() const
+{
+	if (PlayerSlot == 0)
+	{
+		return TEXT("Ember Mend");
+	}
+	if (PlayerSlot == 1)
+	{
+		return TEXT("Cinder Flare");
+	}
+	return FString();
+}
+
+float AAshenRelayPlayerState::GetSecondSkillStaminaCost() const
+{
+	if (PlayerSlot == 0)
+	{
+		return 20.f;
+	}
+	if (PlayerSlot == 1)
+	{
+		return 15.f;
+	}
+	return 0.f;
+}
+
+float AAshenRelayPlayerState::GetSecondSkillCooldownRemaining() const
+{
+	if (!AbilitySystemComponent)
+	{
+		return 0.f;
+	}
+
+	FGameplayTagContainer CooldownTags;
+	if (PlayerSlot == 0)
+	{
+		CooldownTags.AddTag(AshenRelayGameplayTags::Cooldown_EmberMend);
+	}
+	else if (PlayerSlot == 1)
+	{
+		CooldownTags.AddTag(AshenRelayGameplayTags::Cooldown_CinderFlare);
+	}
+	else
+	{
+		return 0.f;
+	}
+
+	const FGameplayEffectQuery Query = FGameplayEffectQuery::MakeQuery_MatchAnyOwningTags(CooldownTags);
+	TArray<float> RemainingTimes = AbilitySystemComponent->GetActiveEffectsTimeRemaining(Query);
+	float MaxRemaining = 0.f;
+	for (const float Remaining : RemainingTimes)
+	{
+		MaxRemaining = FMath::Max(MaxRemaining, Remaining);
+	}
+	return FMath::Max(0.f, MaxRemaining);
+}
+
+bool AAshenRelayPlayerState::IsSecondSkillReady() const
+{
+	return (PlayerSlot == 0 || PlayerSlot == 1) && !IsDead()
+		&& GetSecondSkillCooldownRemaining() <= 0.f
+		&& GetStaminaValue() + KINDA_SMALL_NUMBER >= GetSecondSkillStaminaCost();
+}
+
+bool AAshenRelayPlayerState::TryActivateSecondSkillForServer()
+{
+	if (!HasAuthority() || !AbilitySystemComponent)
+	{
+		return false;
+	}
+
+	const TSubclassOf<UGameplayAbility> SkillClass = GetSecondSkillAbilityClass();
+	if (!SkillClass)
+	{
+		return false;
+	}
+
+	const FGameplayAbilitySpec* Spec = AbilitySystemComponent->FindAbilitySpecFromClass(SkillClass);
+	if (!Spec)
+	{
+		UE_LOG(LogAshenRelay, Warning, TEXT("[PIE Net][AAshenRelayPlayerState][ActivateSkill2][MissingSpec] World=%s PlayerId=%d PlayerSlot=%d Ability=%s"),
+			*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(SkillClass.Get()));
+		return false;
+	}
+
+	const bool bActivated = AbilitySystemComponent->InternalTryActivateAbility(Spec->Handle, FPredictionKey(), nullptr, nullptr, nullptr);
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][ActivateSkill2] World=%s PlayerId=%d PlayerSlot=%d Ability=%s Result=%d Stamina=%.1f CooldownRemaining=%.2f"),
+		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(SkillClass.Get()), bActivated ? 1 : 0,
+		GetStaminaValue(), GetSecondSkillCooldownRemaining());
+	return bActivated;
+}
+
+TSubclassOf<UGameplayAbility> AAshenRelayPlayerState::GetUltimateAbilityClass() const
+{
+	if (PlayerSlot == 0)
+	{
+		return Slot0UltimateAbilityClass
+			? Slot0UltimateAbilityClass
+			: TSubclassOf<UGameplayAbility>(UAshenRelayEmberRequiemAbility::StaticClass());
+	}
+	if (PlayerSlot == 1)
+	{
+		return Slot1UltimateAbilityClass
+			? Slot1UltimateAbilityClass
+			: TSubclassOf<UGameplayAbility>(UAshenRelayCinderCataclysmAbility::StaticClass());
+	}
+	return nullptr;
+}
+
+FString AAshenRelayPlayerState::GetUltimateName() const
+{
+	if (PlayerSlot == 0)
+	{
+		return TEXT("Ember Requiem");
+	}
+	if (PlayerSlot == 1)
+	{
+		return TEXT("Cinder Cataclysm");
+	}
+	return FString();
+}
+
+float AAshenRelayPlayerState::GetUltimateCooldownRemaining() const
+{
+	if (!AbilitySystemComponent)
+	{
+		return 0.f;
+	}
+
+	FGameplayTagContainer CooldownTags;
+	if (PlayerSlot == 0)
+	{
+		CooldownTags.AddTag(AshenRelayGameplayTags::Cooldown_EmberRequiem);
+	}
+	else if (PlayerSlot == 1)
+	{
+		CooldownTags.AddTag(AshenRelayGameplayTags::Cooldown_CinderCataclysm);
+	}
+	else
+	{
+		return 0.f;
+	}
+
+	const FGameplayEffectQuery Query = FGameplayEffectQuery::MakeQuery_MatchAnyOwningTags(CooldownTags);
+	TArray<float> RemainingTimes = AbilitySystemComponent->GetActiveEffectsTimeRemaining(Query);
+	float MaxRemaining = 0.f;
+	for (const float Remaining : RemainingTimes)
+	{
+		MaxRemaining = FMath::Max(MaxRemaining, Remaining);
+	}
+	return FMath::Max(0.f, MaxRemaining);
+}
+
+bool AAshenRelayPlayerState::IsUltimateReady() const
+{
+	return (PlayerSlot == 0 || PlayerSlot == 1) && !IsDead()
+		&& GetUltimateCooldownRemaining() <= 0.f
+		&& GetEmberEnergyValue() + KINDA_SMALL_NUMBER >= GetUltimateEnergyCost();
+}
+
+bool AAshenRelayPlayerState::TryActivateUltimateForServer()
+{
+	if (!HasAuthority() || !AbilitySystemComponent)
+	{
+		return false;
+	}
+
+	const TSubclassOf<UGameplayAbility> UltimateClass = GetUltimateAbilityClass();
+	if (!UltimateClass)
+	{
+		return false;
+	}
+
+	const FGameplayAbilitySpec* Spec = AbilitySystemComponent->FindAbilitySpecFromClass(UltimateClass);
+	if (!Spec)
+	{
+		UE_LOG(LogAshenRelay, Warning, TEXT("[PIE Net][AAshenRelayPlayerState][ActivateUltimate][MissingSpec] World=%s PlayerId=%d PlayerSlot=%d Ability=%s"),
+			*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(UltimateClass.Get()));
+		return false;
+	}
+
+	const bool bActivated = AbilitySystemComponent->InternalTryActivateAbility(Spec->Handle, FPredictionKey(), nullptr, nullptr, nullptr);
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][ActivateUltimate] World=%s PlayerId=%d PlayerSlot=%d Ability=%s Result=%d EmberEnergy=%.1f CooldownRemaining=%.2f"),
+		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(UltimateClass.Get()), bActivated ? 1 : 0,
+		GetEmberEnergyValue(), GetUltimateCooldownRemaining());
+	return bActivated;
+}
+
 int32 AAshenRelayPlayerState::GetActiveEffectCount() const
 {
 	return AbilitySystemComponent ? AbilitySystemComponent->GetNumActiveGameplayEffects() : 0;
@@ -384,8 +778,31 @@ void AAshenRelayPlayerState::EnsureStartupAbilitiesGranted()
 	AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(AbilityClass, 1, INDEX_NONE, this));
 	++StartupGrantCount;
 
-	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][GrantStartupAbilities] World=%s PlayerId=%d PlayerSlot=%d Ability=%s AbilityCount=%d GrantCount=%d"),
-		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(AbilityClass.Get()), GetGrantedAbilityCount(), StartupGrantCount);
+	// D12-01: seated players also receive the role skill for their seat (seat 0 Ember Nova, seat 1 Cinder Lance).
+	// Spectators have no seat and receive no skill. Both specs stay granted across respawns.
+	const TSubclassOf<UGameplayAbility> SkillClass = GetSkillAbilityClass();
+	if (SkillClass)
+	{
+		AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(SkillClass, 1, INDEX_NONE, this));
+	}
+
+	// D12-03: and the seat's second (Q) skill (seat 0 Ember Mend, seat 1 Cinder Flare).
+	const TSubclassOf<UGameplayAbility> SecondSkillClass = GetSecondSkillAbilityClass();
+	if (SecondSkillClass)
+	{
+		AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(SecondSkillClass, 1, INDEX_NONE, this));
+	}
+
+	// D12-09: and the seat's third (R ultimate) skill (seat 0 Ember Requiem, seat 1 Cinder Cataclysm).
+	const TSubclassOf<UGameplayAbility> UltimateClass = GetUltimateAbilityClass();
+	if (UltimateClass)
+	{
+		AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(UltimateClass, 1, INDEX_NONE, this));
+	}
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][GrantStartupAbilities] World=%s PlayerId=%d PlayerSlot=%d Ability=%s Skill=%s Skill2=%s Ultimate=%s AbilityCount=%d GrantCount=%d"),
+		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, *GetNameSafe(AbilityClass.Get()), *GetNameSafe(SkillClass.Get()),
+		*GetNameSafe(SecondSkillClass.Get()), *GetNameSafe(UltimateClass.Get()), GetGrantedAbilityCount(), StartupGrantCount);
 }
 
 void AAshenRelayPlayerState::EnsureAbilityCallbacksBound()
@@ -452,6 +869,30 @@ float AAshenRelayPlayerState::GetMaxStaminaValue() const
 	return AttributeSet ? AttributeSet->GetMaxStamina() : 0.f;
 }
 
+float AAshenRelayPlayerState::GetEmberEnergyValue() const
+{
+	return AttributeSet ? AttributeSet->GetEmberEnergy() : 0.f;
+}
+
+float AAshenRelayPlayerState::GetMaxEmberEnergyValue() const
+{
+	return AttributeSet ? AttributeSet->GetMaxEmberEnergy() : 0.f;
+}
+
+bool AAshenRelayPlayerState::SetEmberEnergyForTest(float NewEnergy)
+{
+	if (!HasAuthority() || !AttributeSet || !AbilitySystemComponent)
+	{
+		return false;
+	}
+
+	AttributeSet->SetEmberEnergy(NewEnergy);
+
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][SetEmberEnergyForTest] World=%s PlayerId=%d PlayerSlot=%d NewEnergy=%.1f Current=%.1f"),
+		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, NewEnergy, AttributeSet->GetEmberEnergy());
+	return true;
+}
+
 bool AAshenRelayPlayerState::ActivateStrikeForTest(AActor* Target)
 {
 	if (!HasAuthority() || !AbilitySystemComponent || !StartupAbilityClass)
@@ -485,7 +926,7 @@ bool AAshenRelayPlayerState::ApplyDamageToSelfForTest(float Amount)
 		return false;
 	}
 
-	const bool bApplied = UAshenRelayCombatStatics::ApplyDamage(AbilitySystemComponent, AbilitySystemComponent, Amount);
+	const bool bApplied = UAshenRelayCombatStatics::ApplyDamage(AbilitySystemComponent, AbilitySystemComponent, Amount, EAshenRelayHitFeedbackKind::Debug);
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayPlayerState][ApplyDamageToSelfForTest] World=%s PlayerId=%d PlayerSlot=%d Applied=%d Amount=%.1f Health=%.1f Dead=%d DeadTag=%d"),
 		*GetPathNameSafe(GetWorld()), GetPlayerId(), PlayerSlot, bApplied ? 1 : 0, Amount,
 		GetHealthValue(), bIsDead ? 1 : 0, HasDeadTag() ? 1 : 0);

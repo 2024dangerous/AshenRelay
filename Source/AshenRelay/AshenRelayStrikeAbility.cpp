@@ -97,7 +97,7 @@ void UAshenRelayStrikeAbility::ActivateAbility(const FGameplayAbilitySpecHandle 
 		return;
 	}
 
-	const bool bApplied = UAshenRelayCombatStatics::ApplyDamage(SourceASC, TargetASC, DamageAmount);
+	const bool bApplied = UAshenRelayCombatStatics::ApplyDamage(SourceASC, TargetASC, DamageAmount, EAshenRelayHitFeedbackKind::PlayerBasic);
 	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][UAshenRelayStrikeAbility][Activated] World=%s Source=%s Target=%s Damage=%.1f Applied=%d SourceStamina=%.1f TargetHealth=%.1f"),
 		*GetPathNameSafe(GetWorld()), *GetNameSafe(AvatarActor), *GetNameSafe(TargetActor), DamageAmount, bApplied ? 1 : 0,
 		SourceAttributes ? SourceAttributes->GetStamina() : 0.f, TargetAttributes ? TargetAttributes->GetHealth() : 0.f);

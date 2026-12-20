@@ -1,4 +1,5 @@
 #include "AshenRelayEnemy.h"
+#include "AshenRelay.h"
 #include "AshenRelayAttributeSet.h"
 #include "AshenRelayCharacter.h"
 #include "AshenRelayCombatStatics.h"
@@ -12,6 +13,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "EngineUtils.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/GameStateBase.h"
 #include "Net/UnrealNetwork.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -76,6 +78,80 @@ void AAshenRelayEnemy::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& Out
 	DOREPLIFETIME(AAshenRelayEnemy, FocusPawn);
 	DOREPLIFETIME(AAshenRelayEnemy, bEnraged);
 	DOREPLIFETIME(AAshenRelayEnemy, LandedHits);
+	DOREPLIFETIME(AAshenRelayEnemy, bEmberMarked);
+	DOREPLIFETIME(AAshenRelayEnemy, EmberMarkUntil);
+}
+
+void AAshenRelayEnemy::ApplyEmberMark(float Duration)
+{
+	UWorld* World = GetWorld();
+	if (!HasAuthority() || !IsValid(Attributes) || !(Attributes->GetHealth() > 0.f) || !World || !FMath::IsFinite(Duration) || Duration <= 0.f)
+	{
+		return;
+	}
+	const AGameStateBase* GS = World->GetGameState();
+	const double ServerNow = GS ? GS->GetServerWorldTimeSeconds() : World->GetTimeSeconds();
+	bEmberMarked = true;
+	EmberMarkEnd = World->GetTimeSeconds() + Duration;
+	EmberMarkUntil = ServerNow + Duration;
+	ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayEnemy][EmberMark][Applied] World=%s Enemy=%s Duration=%.2f"), *GetPathNameSafe(World), *GetName(), Duration);
+}
+
+void AAshenRelayEnemy::ClearEmberMark()
+{
+	if (!HasAuthority() || !bEmberMarked)
+	{
+		return;
+	}
+	bEmberMarked = false;
+	EmberMarkEnd = 0.0;
+	EmberMarkUntil = 0.0;
+	ForceNetUpdate();
+}
+
+bool AAshenRelayEnemy::ConsumeEmberMark()
+{
+	if (!HasAuthority() || !IsEmberMarked())
+	{
+		return false;
+	}
+	ClearEmberMark();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayEnemy][EmberMark][Consumed] World=%s Enemy=%s"), *GetPathNameSafe(GetWorld()), *GetName());
+	return true;
+}
+
+bool AAshenRelayEnemy::IsEmberMarked() const
+{
+	if (!bEmberMarked)
+	{
+		return false;
+	}
+	if (HasAuthority())
+	{
+		const UWorld* World = GetWorld();
+		return World && World->GetTimeSeconds() < EmberMarkEnd;
+	}
+	return true;
+}
+
+float AAshenRelayEnemy::GetEmberMarkSeconds() const
+{
+	if (!bEmberMarked)
+	{
+		return 0.f;
+	}
+	const UWorld* World = GetWorld();
+	if (!World)
+	{
+		return 0.f;
+	}
+	const AGameStateBase* GS = World->GetGameState();
+	if (GS)
+	{
+		return FMath::Max(0.f, float(EmberMarkUntil - GS->GetServerWorldTimeSeconds()));
+	}
+	return FMath::Max(0.f, float(EmberMarkEnd - World->GetTimeSeconds()));
 }
 
 UAbilitySystemComponent* AAshenRelayEnemy::GetAbilitySystemComponent() const { return ASC.Get(); }
@@ -177,6 +253,7 @@ void AAshenRelayEnemy::OnHealthChanged(const FOnAttributeChangeData& Change)
 void AAshenRelayEnemy::Die()
 {
 	if (Action == ERelayEnemyAction::Dead) return;
+	ClearEmberMark();
 	FocusPawn = nullptr;
 	Enter(ERelayEnemyAction::Dead);
 	ASC->CancelAllAbilities();
@@ -188,8 +265,12 @@ void AAshenRelayEnemy::Die()
 void AAshenRelayEnemy::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (!HasAuthority() || Action == ERelayEnemyAction::Dead) return;
 	const double Now = GetWorld()->GetTimeSeconds();
+	if (HasAuthority() && bEmberMarked && Now >= EmberMarkEnd)
+	{
+		ClearEmberMark();
+	}
+	if (!HasAuthority() || Action == ERelayEnemyAction::Dead) return;
 	if (ASC->HasMatchingGameplayTag(AshenRelayGameplayTags::State_Control_Stunned)
 		|| ASC->HasMatchingGameplayTag(AshenRelayGameplayTags::State_Downed))
 	{
@@ -213,7 +294,7 @@ void AAshenRelayEnemy::Tick(float DeltaSeconds)
 		Enter(ERelayEnemyAction::Recover, Heavy ? 1.6 : 1.9);
 		if (CanSee(FocusPawn) && GetDistanceTo(FocusPawn) <= 170.f
 			&& FVector::DotProduct(GetActorForwardVector(), (FocusPawn->GetActorLocation() - GetActorLocation()).GetSafeNormal2D()) >= 0.5
-			&& UAshenRelayCombatStatics::ApplyDamage(ASC, FocusPawn->GetAbilitySystemComponent(), Heavy ? 18.f : 10.f))
+			&& UAshenRelayCombatStatics::ApplyDamage(ASC, FocusPawn->GetAbilitySystemComponent(), Heavy ? 18.f : 10.f, EAshenRelayHitFeedbackKind::EnemyMelee))
 		{
 			++LandedHits;
 			ForceNetUpdate();
