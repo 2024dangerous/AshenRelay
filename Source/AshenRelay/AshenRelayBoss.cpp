@@ -238,6 +238,26 @@ float AAshenRelayBoss::GetWarningSeconds() const
 
 int32 AAshenRelayBoss::GetWarningSegments() const { return Outline->GetInstanceCount(); }
 
+bool AAshenRelayBoss::IsLocationInWarning(const FVector& Location) const
+{
+	const float Radius = GetWarningRadius();
+	if (Radius <= 0.f)
+	{
+		return false;
+	}
+	const FVector Delta = Location - GetActorLocation();
+	if (Delta.SizeSquared2D() > Radius * Radius || FMath::Abs(Delta.Z) > 130.f)
+	{
+		return false;
+	}
+	if (Action == ERelayEnemyAction::Cleave && Delta.SizeSquared2D() > 1.f
+		&& FVector::DotProduct(GetActorForwardVector(), Delta.GetSafeNormal2D()) < FMath::Cos(FMath::DegreesToRadians(HalfArc)))
+	{
+		return false;
+	}
+	return true;
+}
+
 bool AAshenRelayBoss::StartSpecial()
 {
 	if (GetDistanceTo(FocusPawn) > 220.f || !CanSee(FocusPawn)) return false;

@@ -63,6 +63,9 @@ private:
 	UFUNCTION(NetMulticast, Unreliable)
 	void MulticastSwing(uint8 Step);
 	void PlayCombatClip(UAnimSequence* Clip, bool bHit);
+	/** D11-03: local-only camera shake triggered by damage taken and ultimate casts. */
+	void TriggerCameraShake(float Strength, float Duration = 0.35f);
+	void UpdateCameraShake();
 	UPROPERTY(EditDefaultsOnly, Category="Combat")
 	TArray<TObjectPtr<UAnimSequence>> AttackClips;
 	UPROPERTY(EditDefaultsOnly, Category="Combat")
@@ -155,6 +158,18 @@ public:
 	int32 GetProbeSkill2Casts() const { return PlayedSkill2; }
 	UFUNCTION(BlueprintPure, Category="Probe")
 	int32 GetProbeUltimateCasts() const { return PlayedUltimates; }
+	/** D11-03 probes: client-only sound cues and local camera shake. */
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSfxCount() const { return PlayedSfx; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeSfxKind() const { return LastSfxKind; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	int32 GetProbeShakeCount() const { return ShakeCount; }
+	UFUNCTION(BlueprintPure, Category="Probe")
+	float GetProbeShakeIntensity() const { return CurrentShake; }
+	/** D11-03 probe: peak strength of the latest local camera shake (survives the short 0.35 s decay for polling). */
+	UFUNCTION(BlueprintPure, Category="Probe")
+	float GetProbeShakePeak() const { return PeakShake; }
 	/** D11-02 probe: current ground-FX instance count (0 when the short 0.35 s cue finished). */
 	UFUNCTION(BlueprintPure, Category="Probe")
 	int32 GetProbeSkillFxInstances() const;
@@ -170,6 +185,15 @@ private:
 	double ProbeApproachUntil = 0.0;
 	int32 PlayedAttacks = 0;
 	int32 PlayedHits = 0;
+	int32 PlayedSfx = 0;
+	int32 LastSfxKind = -1;
+	int32 ShakeCount = 0;
+	double ShakeStart = -1.0;
+	double ShakeEnd = -1.0;
+	float ShakeStrength = 0.f;
+	float ShakeDuration = 0.35f;
+	float CurrentShake = 0.f;
+	float PeakShake = 0.f;
 public:
 
 	/** IAbilitySystemInterface: forwards to the PlayerState ASC; returns null until the PlayerState is available. */

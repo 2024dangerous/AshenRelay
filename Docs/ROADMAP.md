@@ -18,7 +18,7 @@
 | D08 | 作品展示 | 可复现的运行说明、演示录像和技术复盘能对应到实现与测试 |
 
 <a id="d09-d15"></a>
-## D09–D15 路线（D09 已发布，D10 已启动，D11 首批切片与 D12 扩展已落地，其余待确认）
+## D09–D15 路线（D09 已发布，D10 已启动，D11 表现/音效/预警与 D12 技能体系及验收补强已落地，其余待确认）
 
 基线为 `v0.1.0`；`v0.2.0` 已交付 D09 双人完整对局。D01–D08 保留原编号，采集问题作为 D08 子任务处理，见[审查与任务清单](REVIEW-v0.1.0.md)。以下顺序供排期，实际接手和占用以 [STATUS.md](STATUS.md) 为准。
 
@@ -49,6 +49,10 @@
 D09-00 的已确认规则、同帧结算优先级、特殊胜利结局「余烬同归」、状态机、接口边界与验收矩阵见 [D09-00-RULES.md](D09-00-RULES.md)。
 
 ## 决策记录
+
+- 2026-12-21 v0.3.1 发布（按用户“推送一版”）：将 v0.3.0（bebe665）之后完成的 D11-03/D11-04/D12-11（攻击/受击/技能音效、本地镜头震动、Boss 预警横幅及终极技边界与登录宽限保留验收，AshenMCP beta.38 / 244 个工具）连同文档合并提交并推送 `origin/main`，同时创建并推送注解标签 `v0.3.1`。方向与核心类职责未变；独立 DS/打包/弱网继续暂停。验证范围与未覆盖项见 [STATUS.md](STATUS.md) 最新交接。
+
+- 2026-12-21 D11-03/D11-04/D12-11 攻击/受击音画与预警可读性、对应自动化与终极技/登录宽限边界验收落地（按用户“11和12不是还没做完吗。先做这个吧”执行，补完 D11 与 D12 的剩余验收缺口；不改变核心类职责与服务器权威归属，独立 DS/打包/弱网继续暂停）。① **D11-03 客户端表现**：新增 `Source/AshenRelay/AshenRelaySfx.h/.cpp`（`EAshenRelaySfxKind` 0–13：PlayerSwing/PlayerHit/六个技能与终极技/EnemySwing/EnemyHeavy/EnemyStagger/EnemyDeath/BossWarning/BossImpact；运行时合成 22050 Hz 单声道 16-bit PCM 经 `USoundWaveProcedural` 播放，无音频资源；`HasAuthority()` 与 `NM_DedicatedServer` 拒绝），`AAshenRelayGameState` 以非复制 `ClientSfxWaves`（2.5 s 或 24 条上限清理）保活；`AAshenRelayCharacter` 在 `ReactToDamage` 播放 PlayerHit 并触发本地镜头震动（0.55/0.35 s）、`MulticastSwing(Step>0)` 播放 PlayerSwing、`PlaySkillCue(Kind)` 播放 `EmberNova+Kind` 并为 Kind ≥ 4 触发 0.9/0.5 s 震动；`UpdateCameraShake` 在 Tick 中按剩余时间平方衰减并偏移本地 `FollowCamera` 相对位置/旋转，归零后复位；探针 `GetProbeSfxCount`/`GetProbeSfxKind`/`GetProbeShakeCount`/`GetProbeShakeIntensity`/`GetProbeShakePeak`（粘性峰值，便于低频轮询）。`AAshenRelayEnemy::OnRep_Action` 在客户端按动作（Jab/Heavy/Stagger/Broken/Dead/Quake/Cleave/预警后 Recover）播放并计数音效。`AAshenRelayBoss::IsLocationInWarning` 提供圆形半径或 Cleave ±60° 扇形且高度差 ±130 cm 的危险判定；HUD 快照新增 `BossWarningRadius`/`BossWarningCone`/`LocalInBossWarning`，`DrawWarningBanner` 在本地处于预警范围时于顶部绘制 `... WARNING x.xxs MOVE OUT OR DODGE` 横幅。② **工具与自动化（D11-04 / D12-11）**：`Content/Python/ashen_editor.py` 的 `pie_action` 玩家行新增 `sfx`/`sfx_kind`/`shakes`/`shake`/`shake_peak`，敌人/Boss 行 include `sfx`/`sfx_kind`/`segments`/`seconds`/`radius`/`cues`/`landed` 等；`HUD_SNAPSHOT_FIELDS` 新增 `boss_warning_radius`/`boss_warning_cone`/`local_in_boss_warning`；`ashen_commands.py` 同步描述。（`Content/Python/init_unreal.py` 轮询间隔保持 0.25 s 未改；后台离屏编辑器在双客户端 PIE 下约 22–40 FPS，明显低于前台约 59 FPS 基线，曾尝试缩短轮询到 0.05 s，虽缓解 `pie_test_battle` 却使 `pie_test_respawn` 依赖旧延迟的冷却窗口越界，已回退。）`Tools/AshenMCP/diagnostics.py`：`test_feedback` 增补狂暴普通敌人 Heavy（18、Stagger/Heavy 音效与 victim 受击反馈）、客户端音效计数/种类与权威世界为 0、受击动画与本地镜头震动峰值/衰减、Boss 预警快照（半径 300、非扇形、本地危险、60 段预警环）与命中后清除，并按后台帧率放宽轮询超时、先抓 1.1 s 飘字窗口再核对粘性计数；`test_ultimate` 增补 4 s 护幕先于 6 s 烬印到期（HUD/三端状态）、30 血 Boss 再次 Nova 后印记自然到期与 HUD 清除，以及全新 PIE 会话（探针 40/100 能量）下普攻破防触发 `Broken` 后 Nova（200→155、施印）接 Cinder Cataclysm：60×1.5×1.5=135（155→20）、`Broken` 清除转 `Shift`、印记消耗、余烬回响 +10 体力/+10 能量与两端 HUD 135 飘字/冷却/能量/体力一致；`test_login` 增补离场前两名玩家靠近 Boss、1 号经体力（65）与能量（60）探针后施放 Cinder Flare、0 号施放 Ember Mend，宽限重连恢复后核对缺席席位 Q 冷却、体力 80、能量 60 与双方 4 s 护幕仍在及两端 HUD 一致。`Tools/AshenMCP/server.py` 更新 `pie_test_ultimate`/`pie_test_feedback`/`pie_test_login` 描述并升至 `2.0.0-beta.38`（工具数仍 244）。理由：D11 需要可听/可见的攻击、受击、技能、敌人与 Boss 预警反馈且不依赖外部音频资源，D12 需要补齐终极技到期/叠加与登录宽限保留状态的自动化证据。影响：需重新构建游戏模块（`AshenRelayCharacter`/`Enemy`/`Boss`/`GameState`/`HUD` 与新增 `AshenRelaySfx`）并重启编辑器；`init_unreal.py` 为编辑器启动脚本；无需重建 `AshenMCPBridge`。实测与未覆盖见 [STATUS.md](STATUS.md) 最新交接。
 
 - 2026-12-21 v0.3.0 发布（按用户“好的，帮我推一版”）：将 a19b847（v0.2.0）之后累积的 D10/D10-01、D12-01～D12-10、D11-01/02 及文档/工具（AshenMCP beta.37 / 244 个工具）合并提交并推送 `origin/main`，同时创建并推送注解标签 `v0.3.0`。方向与核心类职责未变；独立 DS/打包/弱网仍按用户先前要求暂停。验证范围与未覆盖项见 [STATUS.md](STATUS.md) 最新交接。
 

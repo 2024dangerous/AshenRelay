@@ -44,6 +44,11 @@ public:
 	bool HasEnemyDeadTag() const;
 	UFUNCTION(BlueprintPure, Category="Enemy")
 	int32 GetEnemyCueCount() const { return CueCount; }
+	/** D11-03 probes: client-only sound cues triggered by replicated action changes. */
+	UFUNCTION(BlueprintPure, Category="Enemy")
+	int32 GetEnemySfxCount() const { return SfxCueCount; }
+	UFUNCTION(BlueprintPure, Category="Enemy")
+	int32 GetEnemySfxKind() const { return LastSfxKind; }
 	/** Damage scaling applied by melee hits; Boss returns >1 while Broken. */
 	virtual float GetIncomingDamageMultiplier() const { return 1.f; }
 	/** D12-02 Ember Mark: applied by Ember Nova; Cinder Lance resonates with a marked target and consumes the mark. */
@@ -77,6 +82,9 @@ protected:
 	UPROPERTY()
 	TMap<ERelayEnemyAction, TObjectPtr<UAnimSequence>> Clips;
 	int32 CueCount = 0;
+	int32 SfxCueCount = 0;
+	int32 LastSfxKind = -1;
+	ERelayEnemyAction LastRepAction = ERelayEnemyAction::Idle;
 
 	double StateEnd = 0;
 	double NextScan = 0;

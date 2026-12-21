@@ -167,6 +167,16 @@ struct FAshenRelayHudSnapshot
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	float BossWarningSeconds = 0.f;
 
+	/** D11-03: warning geometry and whether the local player pawn currently stands inside the danger area. */
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	float BossWarningRadius = 0.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool BossWarningCone = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
+	bool LocalInBossWarning = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AshenRelay|HUD")
 	bool BossBroken = false;
 
@@ -278,6 +288,7 @@ private:
 	void DrawLabel(float X, float Y, const FString& Text, const FLinearColor& Color, float Scale = 1.f) const;
 	void DrawLoginPanel(float SizeX, float SizeY, const AAshenRelayPlayerController* PC) const;
 	void DrawHitFeedbacks() const;
+	void DrawWarningBanner(float SizeX) const;
 
 	FAshenRelayHudSnapshot Snapshot;
 	int32 DrawCount = 0;

@@ -11,6 +11,7 @@
 #include "Engine/Font.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "GameFramework/Pawn.h"
 
 AAshenRelayHUD::AAshenRelayHUD()
 {
@@ -106,6 +107,11 @@ void AAshenRelayHUD::RefreshSnapshot()
 		Next.BossPhase = Boss->GetEnemyPhase();
 		Next.BossAction = Boss->GetEnemyAction();
 		Next.BossWarningSeconds = Boss->GetWarningSeconds();
+		Next.BossWarningRadius = Boss->GetWarningRadius();
+		Next.BossWarningCone = Next.BossAction == TEXT("Cleave");
+		const APawn* LocalPawn = PC ? PC->GetPawn() : nullptr;
+		Next.LocalInBossWarning = LocalState && !Next.LocalDead && LocalPawn && Next.BossWarningRadius > 0.f
+			&& Boss->IsLocationInWarning(LocalPawn->GetActorLocation());
 		Next.BossBroken = Boss->IsBossBroken();
 		Next.BossBrokenSeconds = Boss->GetBrokenSeconds();
 		Next.BossBreakProgress = Boss->GetBossBreakProgress();
@@ -338,6 +344,20 @@ void AAshenRelayHUD::DrawHitFeedbacks() const
 	}
 }
 
+void AAshenRelayHUD::DrawWarningBanner(float SizeX) const
+{
+	if (!Canvas || !Snapshot.LocalInBossWarning || Snapshot.BossWarningSeconds <= 0.f)
+	{
+		return;
+	}
+	const FString Text = FString::Printf(TEXT("%s WARNING  %.2fs   MOVE OUT OR DODGE"),
+		*Snapshot.BossAction.ToUpper(), Snapshot.BossWarningSeconds);
+	const float W = FMath::Min(SizeX - 40.f, 460.f);
+	const float X = (SizeX - W) * 0.5f;
+	DrawPanel(X, 2.f, W, 22.f, FLinearColor(0.35f, 0.03f, 0.02f, 0.82f));
+	DrawLabel(X + 12.f, 5.f, Text, FLinearColor(1.f, 0.72f, 0.2f, 1.f));
+}
+
 void AAshenRelayHUD::DrawHUD()
 {
 	if (!Canvas)
@@ -545,7 +565,11 @@ void AAshenRelayHUD::DrawHUD()
 			if (S.AwayUntil > 0) DrawLabel(LeftX, 4, FString::Printf(TEXT("Reconnect %.1fs"), FMath::Max(0., S.AwayUntil - GS->GetServerWorldTimeSeconds())), WarnColor);
 	}
 
-	// D11-01: floating damage numbers on top of the panels but below the perf readout.
+	// D11-03: local danger banner for the Boss telegraph, then D11-01 floating damage numbers.
+	if (!Settled)
+	{
+		DrawWarningBanner(SizeX);
+	}
 	DrawHitFeedbacks();
 
 	// Local performance panel.

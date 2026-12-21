@@ -23,6 +23,7 @@
 #include "AshenRelayGameState.h"
 #include "AshenRelayEnemy.h"
 #include "AshenRelayBoss.h"
+#include "AshenRelaySfx.h"
 #include "Components/BoxComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -551,6 +552,16 @@ void AAshenRelayCharacter::PlaySkillCue(uint8 Kind)
 	BuildSkillFx(Kind);
 	UAnimSequence* Clip = SkillClips.IsValidIndex(Kind) ? SkillClips[Kind].Get() : nullptr;
 	PlayCombatClip(Clip, false);
+	const EAshenRelaySfxKind Sfx = static_cast<EAshenRelaySfxKind>(int32(EAshenRelaySfxKind::EmberNova) + int32(Kind));
+	if (FAshenRelaySfx::Play(this, Sfx))
+	{
+		++PlayedSfx;
+		LastSfxKind = int32(Sfx);
+	}
+	if (Kind >= 4)
+	{
+		TriggerCameraShake(0.9f, 0.5f);
+	}
 }
 
 void AAshenRelayCharacter::BuildSkillFx(uint8 Kind)
@@ -737,6 +748,62 @@ void AAshenRelayCharacter::ReactToDamage()
 		NextAttackTime = FMath::Max(NextAttackTime, GetWorld()->GetTimeSeconds() + 0.25);
 	}
 	PlayCombatClip(HitClip.Get(), true);
+	if (FAshenRelaySfx::Play(this, EAshenRelaySfxKind::PlayerHit))
+	{
+		++PlayedSfx;
+		LastSfxKind = int32(EAshenRelaySfxKind::PlayerHit);
+	}
+	TriggerCameraShake(0.55f, 0.35f);
+}
+
+void AAshenRelayCharacter::TriggerCameraShake(float Strength, float Duration)
+{
+	if (!IsLocallyControlled() || GetNetMode() == NM_DedicatedServer || Strength <= 0.f || Duration <= 0.f)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	ShakeStart = Now;
+	ShakeEnd = Now + Duration;
+	ShakeDuration = Duration;
+	ShakeStrength = Strength;
+	PeakShake = Strength;
+	++ShakeCount;
+}
+
+void AAshenRelayCharacter::UpdateCameraShake()
+{
+	UWorld* World = GetWorld();
+	if (!World || !FollowCamera)
+	{
+		return;
+	}
+	if (!IsLocallyControlled())
+	{
+		CurrentShake = 0.f;
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (ShakeStart >= 0.0 && Now < ShakeEnd)
+	{
+		const float Remaining = float(1.0 - (Now - ShakeStart) / ShakeDuration);
+		CurrentShake = ShakeStrength * Remaining * Remaining;
+		const float Phase = float(Now - ShakeStart) * 48.f;
+		FollowCamera->SetRelativeLocation(FVector(0.f, 0.f, FMath::Sin(Phase * 1.7f) * CurrentShake * 9.f));
+		FollowCamera->SetRelativeRotation(FRotator(FMath::Sin(Phase * 1.3f) * CurrentShake * 2.2f, 0.f, FMath::Sin(Phase) * CurrentShake * 2.8f));
+	}
+	else if (ShakeStart >= 0.0)
+	{
+		ShakeStart = -1.0;
+		CurrentShake = 0.f;
+		FollowCamera->SetRelativeLocation(FVector::ZeroVector);
+		FollowCamera->SetRelativeRotation(FRotator::ZeroRotator);
+	}
 }
 
 void AAshenRelayCharacter::MulticastSwing_Implementation(uint8 Step)
@@ -744,6 +811,11 @@ void AAshenRelayCharacter::MulticastSwing_Implementation(uint8 Step)
 	// A late stop from the attack channel must not cut off a newer hit reaction.
 	if (!Step && bPlayingHit) return;
 	PlayCombatClip(AttackClips.IsValidIndex(Step - 1) ? AttackClips[Step - 1].Get() : nullptr, false);
+	if (Step > 0 && FAshenRelaySfx::Play(this, EAshenRelaySfxKind::PlayerSwing))
+	{
+		++PlayedSfx;
+		LastSfxKind = int32(EAshenRelaySfxKind::PlayerSwing);
+	}
 }
 
 void AAshenRelayCharacter::PlayCombatClip(UAnimSequence* Clip, bool bHit)
@@ -1068,6 +1140,7 @@ void AAshenRelayCharacter::Tick(float DeltaSeconds)
 		}
 		SkillFxUntil = -1.0;
 	}
+	UpdateCameraShake();
 #if WITH_EDITOR
 	if (IsLocallyControlled() && GetWorld()->GetTimeSeconds() < ProbeApproachUntil)
 	{

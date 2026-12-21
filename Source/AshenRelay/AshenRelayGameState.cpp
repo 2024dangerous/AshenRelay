@@ -6,6 +6,7 @@
 #include "Engine/World.h"
 #include "GameFramework/PlayerState.h"
 #include "HAL/PlatformTime.h"
+#include "Sound/SoundBase.h"
 
 #include "Net/UnrealNetwork.h"
 
@@ -44,6 +45,15 @@ void AAshenRelayGameState::Tick(float DeltaSeconds)
 	{
 		PruneHitFeedbacks(GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0);
 	}
+	if (ClientSfxWaves.Num() > 0)
+	{
+		const double Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+		while (ClientSfxWaves.Num() > 0 && (Now - ClientSfxWaveTimes[0] > 2.5 || ClientSfxWaves.Num() > 24))
+		{
+			ClientSfxWaves.RemoveAt(0);
+			ClientSfxWaveTimes.RemoveAt(0);
+		}
+	}
 	if (GetNetMode() != NM_Client && PendingHitFeedbacks.Num() > 0)
 	{
 		// D11-01: flush queued damage events from the server tick so NetMulticast always runs in a normal world-tick context.
@@ -78,6 +88,16 @@ void AAshenRelayGameState::Tick(float DeltaSeconds)
 			}
 		}
 	}
+}
+
+void AAshenRelayGameState::RegisterClientSfxWave(USoundBase* Wave)
+{
+	if (!Wave || GetNetMode() == NM_DedicatedServer)
+	{
+		return;
+	}
+	ClientSfxWaves.Add(Wave);
+	ClientSfxWaveTimes.Add(GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0);
 }
 
 void AAshenRelayGameState::PruneHitFeedbacks(double Now)

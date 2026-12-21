@@ -137,6 +137,9 @@ public:
 	double GetHitFeedbackLastReceivedAt() const { return LastHitFeedbackReceivedAt; }
 	bool HasHitFeedback() const { return bHasHitFeedback; }
 
+	/** D11-03: keeps a client-only procedural sound wave alive until its short clip has finished. */
+	void RegisterClientSfxWave(class USoundBase* Wave);
+
 	UFUNCTION(BlueprintPure, Category="AshenRelay|Perf")
 	float GetFrameP95Ms() const;
 
@@ -184,6 +187,10 @@ private:
 	double LastHitFeedbackReceivedAt = -1.0;
 	bool bHasHitFeedback = false;
 	void PruneHitFeedbacks(double Now);
+	// D11-03: generated procedural sound waves (client worlds only; never replicated).
+	UPROPERTY()
+	TArray<TObjectPtr<class USoundBase>> ClientSfxWaves;
+	TArray<double> ClientSfxWaveTimes;
 	TArray<float> FrameSamples;
 	int32 FrameWrite = 0;
 	int32 FrameTotalSamples = 0;

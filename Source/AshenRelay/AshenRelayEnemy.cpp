@@ -6,6 +6,7 @@
 #include "AshenRelayGameplayEffects.h"
 #include "AshenRelayGameplayTags.h"
 #include "AshenRelayPlayerState.h"
+#include "AshenRelaySfx.h"
 #include "AbilitySystemComponent.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimInstance.h"
@@ -222,6 +223,39 @@ void AAshenRelayEnemy::OnRep_Action()
 		GetCharacterMovement()->DisableMovement();
 	}
 	if (GetNetMode() == NM_DedicatedServer) return;
+	const ERelayEnemyAction PrevAction = LastRepAction;
+	LastRepAction = Action;
+	if (!HasAuthority())
+	{
+		bool bCue = true;
+		EAshenRelaySfxKind Sfx = EAshenRelaySfxKind::EnemySwing;
+		switch (Action)
+		{
+		case ERelayEnemyAction::Jab: Sfx = EAshenRelaySfxKind::EnemySwing; break;
+		case ERelayEnemyAction::Heavy: Sfx = EAshenRelaySfxKind::EnemyHeavy; break;
+		case ERelayEnemyAction::Stagger: Sfx = EAshenRelaySfxKind::EnemyStagger; break;
+		case ERelayEnemyAction::Broken: Sfx = EAshenRelaySfxKind::EnemyStagger; break;
+		case ERelayEnemyAction::Dead: Sfx = EAshenRelaySfxKind::EnemyDeath; break;
+		case ERelayEnemyAction::Quake:
+		case ERelayEnemyAction::Cleave: Sfx = EAshenRelaySfxKind::BossWarning; break;
+		case ERelayEnemyAction::Recover:
+			if (PrevAction == ERelayEnemyAction::Quake || PrevAction == ERelayEnemyAction::Cleave)
+			{
+				Sfx = EAshenRelaySfxKind::BossImpact;
+			}
+			else
+			{
+				bCue = false;
+			}
+			break;
+		default: bCue = false; break;
+		}
+		if (bCue && FAshenRelaySfx::Play(this, Sfx))
+		{
+			++SfxCueCount;
+			LastSfxKind = int32(Sfx);
+		}
+	}
 	UAnimSequence* Clip = Clips.FindRef(Action);
 	if (Action == ERelayEnemyAction::Dead && Clip)
 	{

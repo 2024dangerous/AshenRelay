@@ -21,6 +21,8 @@ public:
 	int32 GetWarningSegments() const;
 	UFUNCTION(BlueprintPure, Category="Boss")
 	float GetWarningSeconds() const;
+	/** D11-03: true when a world location is inside the current warning's damage area (radius, height and Cleave cone). */
+	bool IsLocationInWarning(const FVector& Location) const;
 	/** Distinct players that have struck this Boss during the current attack warning (0..2). */
 	UFUNCTION(BlueprintPure, Category="Boss")
 	int32 GetBossBreakProgress() const { return BreakProgress; }

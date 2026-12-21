@@ -752,7 +752,8 @@ def pie_action(slot, action):
                              "action": pawn.get_enemy_action(), "focus": pawn.get_enemy_target_slot(),
                              "phase": pawn.get_enemy_phase(), "landed": pawn.get_enemy_hits(),
                              "dead_tag": pawn.has_enemy_dead_tag(), "pos": xyz(pawn.get_actor_location()),
-                             "cues": pawn.get_enemy_cue_count(), "server": pawn.get_local_role() == unreal.NetRole.ROLE_AUTHORITY,
+                             "cues": pawn.get_enemy_cue_count(), "sfx": optional_call(pawn, "get_enemy_sfx_count"),
+                             "sfx_kind": optional_call(pawn, "get_enemy_sfx_kind"), "server": pawn.get_local_role() == unreal.NetRole.ROLE_AUTHORITY,
                              "asc_owner": asc.get_owner() == pawn if asc else False})
                 continue
             if hasattr(pawn, "get_probe_health"):
@@ -774,6 +775,11 @@ def pie_action(slot, action):
                    "ultimates": optional_call(pawn, "get_probe_ultimate_casts"),
                    "fx": optional_call(pawn, "get_probe_skill_fx_instances"),
                    "fx_kind": optional_call(pawn, "get_probe_skill_fx_kind"),
+                   "sfx": optional_call(pawn, "get_probe_sfx_count"),
+                   "sfx_kind": optional_call(pawn, "get_probe_sfx_kind"),
+                   "shakes": optional_call(pawn, "get_probe_shake_count"),
+                   "shake": optional_call(pawn, "get_probe_shake_intensity"),
+                   "shake_peak": optional_call(pawn, "get_probe_shake_peak"),
                    "temp": state.get_temporary_state_tag_count(), "ping_ms": state.get_ping_in_milliseconds(),
                    "lock": lock.get_name() if lock else None, "pos": xyz(pawn.get_actor_location()),
                    "hp": state.get_health_value(), "max_hp": state.get_max_health_value(),
@@ -813,7 +819,8 @@ HUD_SNAPSHOT_FIELDS = (
     "teammate_ember_energy", "teammate_max_ember_energy", "teammate_dead",
     "teammate_ember_ward", "teammate_ember_ward_seconds",
     "boss_visible", "boss_health", "boss_max_health", "boss_phase", "boss_action",
-    "boss_warning_seconds", "boss_broken", "boss_broken_seconds",
+    "boss_warning_seconds", "boss_warning_radius", "boss_warning_cone", "local_in_boss_warning",
+    "boss_broken", "boss_broken_seconds",
     "boss_break_progress", "boss_break_count", "boss_break_interrupted",
     "boss_ember_marked", "boss_ember_mark_seconds",
     "hit_feedback_count", "hit_feedback_total", "hit_feedback_last_amount",
