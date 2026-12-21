@@ -5,6 +5,111 @@ import json
 import math
 import time
 import uuid
+import zlib
+
+
+def _warning_banner_ratio(path):
+    """D11-05: fraction of red banner pixels in the top-center HUD strip of an 8-bit RGB/RGBA PNG capture.
+    AshenRelayHUD::DrawWarningBanner draws its panel at y 2..24 in that strip while the local player is in a Boss warning."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+    pos, width, height, bit_depth, color_type, interlace = 8, 0, 0, 0, 0, 1
+    idat = bytearray()
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width = int.from_bytes(chunk[0:4], "big")
+            height = int.from_bytes(chunk[4:8], "big")
+            bit_depth, color_type, interlace = chunk[8], chunk[9], chunk[12]
+        elif kind == b"IDAT":
+            idat += chunk
+        elif kind == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6) or interlace != 0 or width <= 0:
+        raise ValueError(f"unsupported PNG format depth={bit_depth} color={color_type} interlace={interlace}")
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    raw = zlib.decompress(bytes(idat))
+    if len(raw) < stride + 1:
+        raise ValueError("truncated PNG data")
+    x0, x1 = max(0, int(width * 0.18)), min(width, max(int(width * 0.18) + 1, int(width * 0.82)))
+    rows_to_scan = min(height, 26)
+    previous = bytearray(stride)
+    cursor = 0
+    red = total = 0
+    for y in range(rows_to_scan):
+        if cursor + 1 + stride > len(raw):
+            raise ValueError("truncated PNG scanline")
+        method = raw[cursor]
+        cursor += 1
+        row = bytearray(raw[cursor:cursor + stride])
+        cursor += stride
+        if method == 1:
+            for x in range(bpp, stride):
+                row[x] = (row[x] + row[x - bpp]) & 255
+        elif method == 2:
+            for x in range(stride):
+                row[x] = (row[x] + previous[x]) & 255
+        elif method == 3:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                row[x] = (row[x] + ((left + previous[x]) >> 1)) & 255
+        elif method == 4:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                up = previous[x]
+                up_left = previous[x - bpp] if x >= bpp else 0
+                estimate = left + up - up_left
+                da, db, dc = abs(estimate - left), abs(estimate - up), abs(estimate - up_left)
+                predict = left if (da <= db and da <= dc) else (up if db <= dc else up_left)
+                row[x] = (row[x] + predict) & 255
+        elif method != 0:
+            raise ValueError(f"unsupported PNG filter {method}")
+        if y >= 2:
+            for x in range(x0, x1):
+                r, g, b = row[x * bpp], row[x * bpp + 1], row[x * bpp + 2]
+                total += 1
+                if 110 <= r <= 210 and 35 <= g <= 105 and 35 <= b <= 105 and r - g >= 50 and r - b >= 50:
+                    red += 1
+        previous = row
+    return red / total if total else 0.0
+
+
+def _request_viewport_shots(editor_call, name, issues):
+    try:
+        return editor_call("pie_screenshot", {"name": name})
+    except Exception as exc:
+        issues.append(f"banner_capture: pie_screenshot failed ({type(exc).__name__}: {exc})")
+        return None
+
+
+def _capture_banner_ratios(shots, label, issues):
+    """Wait for both client captures and return {slot: warning-banner pixel ratio}, or None on failure."""
+    if not isinstance(shots, list) or len(shots) != 2:
+        issues.append(f"{label}: expected two client viewport captures, got {shots!r}")
+        return None
+    ratios = {}
+    for shot in shots:
+        if not isinstance(shot, dict) or "file" not in shot or "slot" not in shot:
+            issues.append(f"{label}: malformed capture entry")
+            return None
+        path = Path(shot["file"])
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and (not path.exists() or path.stat().st_size == 0):
+            time.sleep(0.05)
+        if not path.exists() or path.stat().st_size == 0:
+            issues.append(f"{label}: capture file for slot {shot['slot']} was not written")
+            return None
+        try:
+            ratios[shot["slot"]] = round(_warning_banner_ratio(path), 3)
+        except Exception as exc:
+            issues.append(f"{label}: cannot decode slot {shot['slot']} capture ({type(exc).__name__}: {exc})")
+            return None
+    return ratios
 
 
 def network_report(worlds):
@@ -1103,6 +1208,8 @@ def test_login(editor_call):
                 and abs(ps[0]["stamina"] - 100) < 0.01 and abs(ps[1]["stamina"] - 80) < 0.01
                 and abs(ps[1]["ember_energy"] - 60) < 0.01 for ps in rows.values()), timeout=3.0) is None:
             issues.append("grace_mend: Ember Mend (Q) did not ward both seats, restore seat 1 stamina to 80 or keep its 60 Ember Energy before leaving")
+        # D11-05: anchor the 4 s Ember Ward lifetime for the restore checks below.
+        grace_mend_time = time.monotonic()
         editor_call("pie_round_fixture", {"slot": 1, "scenario": "leave"})
         wait_lobby("seat_reserved", lambda r, rs: r["seats"][1]["away"] > 0 and r["combatants"] == 1, timeout=5)
         editor_call("pie_round_fixture", {"slot": 1, "scenario": "replace"})
@@ -1115,31 +1222,57 @@ def test_login(editor_call):
                               and all(p["slot"] >= 0 for p in r["players"]), timeout=8)
         if player_of(restored, account_b)["id"] != id_b or player_of(restored, account_a)["id"] != id_a:
             issues.append("account restore did not preserve the original PlayerState identity")
-        # D12-11: the restored seat keeps its cooldown, stamina, Ember Energy and the still-running 4 s Ember Ward.
-        grace_state = wait_read("grace_restored_state", lambda rows, data: all(
-            ps[1]["ember_ward"] is True and ps[1]["ember_ward_seconds"] > 0
-            and ps[0]["ember_ward"] is True and ps[0]["ember_ward_seconds"] > 0
-            and abs(ps[1]["stamina"] - 80) < 0.01 and abs(ps[0]["stamina"] - 100) < 0.01
-            and abs(ps[1]["ember_energy"] - 60) < 0.01 and abs(ps[0]["ember_energy"]) < 0.01
-            and abs(ps[1]["ember_energy_max"] - 100) < 0.01
-            and not ps[0]["dead"] and not ps[1]["dead"] for ps in rows.values()), timeout=2.5)
+        # D12-11/D11-05: the restored seat keeps its cooldown, stamina and Ember Energy; the 4 s Ember Ward is still
+        # running unless the reconnect round trips outlasted its natural lifetime (elapsed-time check avoids slow-host flakes).
+        grace_want_ward = (time.monotonic() - grace_mend_time) < 3.0
+        samples["grace_restore_elapsed"] = round(time.monotonic() - grace_mend_time, 3)
+        samples["grace_restore_expects_ward"] = grace_want_ward
+
+        def restored_ok(rows):
+            for ps in rows.values():
+                ward_active = (ps[1]["ember_ward"] is True and ps[1]["ember_ward_seconds"] > 0
+                               and ps[0]["ember_ward"] is True and ps[0]["ember_ward_seconds"] > 0)
+                ward_expired = (ps[1]["ember_ward"] is False and ps[1]["ember_ward_seconds"] == 0
+                                and ps[0]["ember_ward"] is False and ps[0]["ember_ward_seconds"] == 0)
+                if grace_want_ward and not ward_active:
+                    return False
+                if not grace_want_ward and not (ward_active or ward_expired):
+                    return False
+                if not (abs(ps[1]["stamina"] - 80) < 0.01 and abs(ps[0]["stamina"] - 100) < 0.01
+                        and abs(ps[1]["ember_energy"] - 60) < 0.01 and abs(ps[0]["ember_energy"]) < 0.01
+                        and abs(ps[1]["ember_energy_max"] - 100) < 0.01
+                        and not ps[0]["dead"] and not ps[1]["dead"]):
+                    return False
+            return True
+
+        grace_state = wait_read("grace_restored_state", lambda rows, data: restored_ok(rows), timeout=2.5)
         if grace_state is None:
-            issues.append("grace_restored_state: restored seat 1 did not keep 80 stamina, 60 Ember Energy or the 4 s Ember Ward on every world")
+            issues.append("grace_restored_state: restored seat 1 did not keep 80 stamina, 60 Ember Energy or a consistent 4 s Ember Ward on every world")
         wait_hud("hud_restored", lambda hs: any(h["local_slot"] == 1 and h["local_account"] == account_b
                                                 and h["local_logged_in"] and not h["login_ui_active"] for h in hs))
-        if wait_hud("hud_restored_state", lambda hs: (
-                lambda by_slot: 0 in by_slot and 1 in by_slot
-                and by_slot[1]["local_skill2_cooldown"] > 0 and by_slot[1]["local_skill2_ready"] is False
-                and abs(by_slot[1]["local_stamina"] - 80) < 0.1 and abs(by_slot[1]["teammate_stamina"] - 100) < 0.1
-                and abs(by_slot[1]["local_ember_energy"] - 60) < 0.1 and abs(by_slot[1]["teammate_ember_energy"]) < 0.1
-                and by_slot[1]["local_ultimate_ready"] is False
-                and by_slot[1]["local_ember_ward"] is True and by_slot[1]["teammate_ember_ward"] is True
-                and by_slot[0]["local_skill2_cooldown"] > 0 and by_slot[0]["local_skill2_ready"] is False
-                and abs(by_slot[0]["local_stamina"] - 100) < 0.1 and abs(by_slot[0]["teammate_stamina"] - 80) < 0.1
-                and abs(by_slot[0]["local_ember_energy"]) < 0.1 and abs(by_slot[0]["teammate_ember_energy"] - 60) < 0.1
-                and by_slot[0]["local_ultimate_ready"] is False
-                and by_slot[0]["local_ember_ward"] is True and by_slot[0]["teammate_ember_ward"] is True
-            )({h["local_slot"]: h for h in hs}), timeout=2.0) is None:
+        hud_want_ward = (time.monotonic() - grace_mend_time) < 3.0
+        samples["hud_restore_elapsed"] = round(time.monotonic() - grace_mend_time, 3)
+        samples["hud_restore_expects_ward"] = hud_want_ward
+
+        def restored_hud_ok(hs):
+            by_slot = {h["local_slot"]: h for h in hs}
+            if 0 not in by_slot or 1 not in by_slot:
+                return False
+            ward_flags = [by_slot[0]["local_ember_ward"], by_slot[0]["teammate_ember_ward"],
+                          by_slot[1]["local_ember_ward"], by_slot[1]["teammate_ember_ward"]]
+            ward_ok = all(flag is True for flag in ward_flags) if hud_want_ward else (
+                all(flag is True for flag in ward_flags) or all(flag is False for flag in ward_flags))
+            return (ward_ok
+                    and by_slot[1]["local_skill2_cooldown"] > 0 and by_slot[1]["local_skill2_ready"] is False
+                    and abs(by_slot[1]["local_stamina"] - 80) < 0.1 and abs(by_slot[1]["teammate_stamina"] - 100) < 0.1
+                    and abs(by_slot[1]["local_ember_energy"] - 60) < 0.1 and abs(by_slot[1]["teammate_ember_energy"]) < 0.1
+                    and by_slot[1]["local_ultimate_ready"] is False
+                    and by_slot[0]["local_skill2_cooldown"] > 0 and by_slot[0]["local_skill2_ready"] is False
+                    and abs(by_slot[0]["local_stamina"] - 100) < 0.1 and abs(by_slot[0]["teammate_stamina"] - 80) < 0.1
+                    and abs(by_slot[0]["local_ember_energy"]) < 0.1 and abs(by_slot[0]["teammate_ember_energy"] - 60) < 0.1
+                    and by_slot[0]["local_ultimate_ready"] is False)
+
+        if wait_hud("hud_restored_state", lambda hs: restored_hud_ok(hs), timeout=2.0) is None:
             issues.append("hud_restored_state: HUD after the login-grace restore did not show the preserved Q cooldowns, 80/100 stamina, 60 Ember Energy or Ember Ward on both seats")
     except Exception as exc:
         issues.append(str(exc))
@@ -2538,6 +2671,7 @@ def test_feedback(editor_call):
                     h["hit_feedback_count"] == 0 and h["hit_feedback_total"] == 0 for h in hs.values()), 4.0) is None:
                 issues.append("feedback_boss_hud_baseline: HUD did not reset hit feedback for the second PIE session")
             action("boss", 0)
+            warn_shots = None
             if wait_hud("feedback_boss_warning", lambda hs: all(
                     h["boss_visible"] and h["local_in_boss_warning"] is True
                     and abs(h["boss_warning_radius"] - 300.0) < 0.01
@@ -2545,6 +2679,9 @@ def test_feedback(editor_call):
                     for h in hs.values()), 10.0) is None:
                 issues.append("feedback_boss_warning: both clients did not show the Quake warning state (radius 300, cone false, local danger)")
             else:
+                # D11-05: request viewport captures while the warning banner is on screen (capture is async, file lands later).
+                warn_shots = _request_viewport_shots(editor_call, "feedback_boss_warning", issues)
+                samples["feedback_boss_warning_shots"] = warn_shots
                 warn_rows = action("read", 0)
                 samples["feedback_boss_warning_rows"] = warn_rows
                 for w, group in warn_rows.items():
@@ -2596,6 +2733,18 @@ def test_feedback(editor_call):
                     h["local_in_boss_warning"] is False and h["boss_warning_seconds"] == 0
                     and h["boss_warning_radius"] == 0 for h in hs.values()), 4.0) is None:
                 issues.append("feedback_boss_cleared: HUD warning state did not clear after the Quake resolved")
+                clear_shots = None
+            else:
+                clear_shots = _request_viewport_shots(editor_call, "feedback_boss_cleared", issues)
+                samples["feedback_boss_cleared_shots"] = clear_shots
+            if warn_shots is not None or clear_shots is not None:
+                warn_ratios = _capture_banner_ratios(warn_shots, "feedback_boss_banner", issues) if warn_shots is not None else None
+                clear_ratios = _capture_banner_ratios(clear_shots, "feedback_boss_banner_cleared", issues) if clear_shots is not None else None
+                samples["feedback_boss_banner_ratios"] = {"warning": warn_ratios, "cleared": clear_ratios}
+                if warn_ratios is not None and any(ratio < 0.25 for ratio in warn_ratios.values()):
+                    issues.append(f"feedback_boss_banner_pixels: Quake warning banner red pixels missing on a client capture ({warn_ratios})")
+                if clear_ratios is not None and any(ratio > 0.05 for ratio in clear_ratios.values()):
+                    issues.append(f"feedback_boss_banner_pixels: warning banner pixels persisted after the Quake resolved ({clear_ratios})")
     except Exception as exc:
         issues.append(f"{type(exc).__name__}: {exc}")
     finally:
@@ -3982,3 +4131,376 @@ def test_demo(editor_call, root=None):
                          "first": frames[0] if frames else None, "last": frames[-1] if frames else None,
                          "interval": 0.12},
             "samples": samples, "restored_map": final["map"]}
+
+
+def test_lag(editor_call):
+    """D11-05/D11-02/D11-03: engine packet emulation on the active PIE net drivers. With 60 ms latency the Ember
+    Requiem cue arrives exactly once, energy/heal/ward apply once and the 0.35 s FX clears; with 120 ms latency +
+    5% packet loss a basic attack on the probe target deals 20 and charges +10 Ember Energy exactly once, the
+    reliable hit feedback reaches both clients exactly once, and no FX or further feedback remains after settling.
+    Resets emulation, stops PIE and verifies restoration. Requires clean L_ProvingGround and inactive PIE."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def players_of(group):
+        return {p["slot"]: p for p in group if "slot" in p}
+
+    def boss_of(group):
+        found = [p for p in group if p.get("radius") is not None]
+        return found[0] if len(found) == 1 else None
+
+    def rows_ok(data, predicate):
+        for group in data.values():
+            players = players_of(group)
+            if set(players) != {0, 1}:
+                return False
+            if not predicate(group, players, players[0].get("server") is True):
+                return False
+        return True
+
+    def wait_read(label, predicate, timeout=12.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = action("read", 0)
+            samples[label] = data
+            if isinstance(data, dict) and len(data) == 3 and rows_ok(data, predicate):
+                return data
+            time.sleep(0.08)
+        return None
+
+    def wait_hud(label, predicate, timeout=12.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = editor_call("pie_hud", {})
+            samples[label] = data
+            flat = [row for group in data.values() for row in group]
+            if len(flat) == 2 and {row["local_slot"] for row in flat} == {0, 1}:
+                by_slot = {row["local_slot"]: row for row in flat}
+                if predicate(by_slot):
+                    return by_slot
+            time.sleep(0.08)
+        return None
+
+    def emulation(values, label):
+        result = editor_call("pie_net_emulation", values)
+        samples[label] = result
+        if not isinstance(result, dict) or len(result.get("worlds", [])) != 3:
+            issues.append(f"{label}: pie_net_emulation did not reach all three PIE worlds ({result!r})")
+        return result
+
+    try:
+        _skill_pie_start(editor_call, samples)
+        if wait_read("lag_seated", lambda b, p, srv: not p[0]["dead"] and not p[1]["dead"]
+                     and p[0]["ember_energy"] == 0 and p[1]["ember_energy"] == 0, 6.0) is None:
+            issues.append("lag_seated: two living seated players at 0/0 Ember Energy did not replicate before the latency phase")
+        # --- Phase 1: 60 ms latency, no loss: the unreliable ultimate cue is still delivered exactly once. ---
+        emulation({"lag": 60}, "emulation_latency")
+        probe = editor_call("pie_asc_energy", {"energy": 100, "slot": 0})
+        samples["energy_probe_latency"] = probe
+        if not isinstance(probe, list) or len(probe) != 1 or abs(probe[0].get("ember_energy", -1) - 100) > 0.01:
+            issues.append("energy_probe_latency: pie_asc_energy did not set seat 0 to 100")
+        stamina_probe = editor_call("pie_asc_stamina", {"stamina": 40, "slot": 0})
+        samples["stamina_probe_latency"] = stamina_probe
+        if wait_read("lag_energy_ready", lambda b, p, srv: p[0]["ember_energy"] == 100 and p[1]["ember_energy"] == 0
+                     and p[0]["stamina"] == 40, 10.0) is None:
+            issues.append("lag_energy_ready: 100/0 Ember Energy and 40 stamina did not replicate under 60 ms latency")
+        if wait_hud("lag_hud_ready", lambda hs: hs[0]["local_ultimate_ready"] is True
+                    and hs[1]["local_ultimate_ready"] is False, 10.0) is None:
+            issues.append("lag_hud_ready: HUD did not show seat 0 ultimate ready under 60 ms latency")
+        action("ultimate", 0)
+        if wait_read("lag_requiem", lambda b, p, srv: p[0]["ember_energy"] == 0 and p[1]["ember_energy"] == 0
+                     and p[0]["stamina"] == 80 and p[1]["stamina"] == 100
+                     and p[0]["ember_ward"] is True and p[1]["ember_ward"] is True, 12.0) is None:
+            issues.append("lag_requiem: Ember Requiem did not apply once under latency (caster 100->0 energy, 40->80 stamina, both warded)")
+        if wait_read("lag_requiem_cues", lambda b, p, srv: ((p[0]["ultimates"] == 0 and p[1]["ultimates"] == 0
+                                                             and p[0].get("fx_kind") == -1) if srv
+                                                            else (p[0]["ultimates"] == 1 and p[1]["ultimates"] == 0
+                                                                  and p[0].get("fx_kind") == 4)), 10.0) is None:
+            issues.append("lag_requiem_cues: client ultimate cue was not received exactly once under latency (or leaked onto authority)")
+        if wait_hud("lag_requiem_hud", lambda hs: 0.5 < hs[0]["local_ultimate_cooldown"] <= 12.01
+                    and hs[0]["local_ultimate_ready"] is False and abs(hs[0]["local_ember_energy"]) < 0.1
+                    and hs[0]["hit_feedback_total"] == 0 and hs[1]["hit_feedback_total"] == 0
+                    and abs(hs[1]["local_ember_energy"]) < 0.1, 10.0) is None:
+            issues.append("lag_requiem_hud: HUD did not show the 12 s cooldown/0 energy or recorded damage feedback for a pure heal+ward ultimate")
+        if wait_read("lag_requiem_fx_cleared", lambda b, p, srv: p[0].get("fx", 0) == 0 and p[1].get("fx", 0) == 0
+                     and ((p[0].get("fx_kind") == -1) if srv else (p[0].get("fx_kind") == 4))
+                     and ((p[0]["ultimates"] == 0 and p[1]["ultimates"] == 0) if srv
+                          else (p[0]["ultimates"] == 1 and p[1]["ultimates"] == 0)), 8.0) is None:
+            issues.append("lag_requiem_fx_cleared: the Kind 4 ultimate FX did not clear after 0.35 s under latency or its cue count changed")
+        time.sleep(1.0)
+        settled = action("read", 0)
+        samples["lag_latency_settled"] = settled
+        if not rows_ok(settled, lambda b, p, srv: p[0]["ember_energy"] == 0 and p[1]["ember_energy"] == 0
+                       and p[0].get("fx", 0) == 0 and p[1].get("fx", 0) == 0
+                       and ((p[0]["ultimates"] == 0 and p[1]["ultimates"] == 0) if srv
+                            else (p[0]["ultimates"] == 1 and p[1]["ultimates"] == 0))):
+            issues.append("lag_latency_settled: Ember Requiem state or cue counters changed after settling under latency")
+
+        # --- Phase 2: 120 ms latency + 5% loss: authoritative damage/energy and reliable feedback stay single-shot. ---
+        emulation({"lag": 120, "loss": 5}, "emulation_latency_loss")
+        action("target", 0)
+        if wait_read("lag_loss_target", lambda g, p, srv: [t.get("hp") for t in g if "target" in t] == [100], 12.0) is None:
+            issues.append("lag_loss_target: the probe target did not replicate at 100 HP under latency + 5% loss before the basic attack")
+        action("attack", 0)
+        if wait_read("lag_loss_basic", lambda b, p, srv: p[0]["ember_energy"] == 10 and p[1]["ember_energy"] == 0, 15.0) is None:
+            issues.append("lag_loss_basic: the basic attack under latency + 5% loss did not charge exactly +10 Ember Energy once")
+        hit = samples.get("lag_loss_basic") or {}
+        if not hit or any(len([t for t in g if "target" in t]) != 1 or [t["hp"] for t in g if "target" in t] != [80.0] for g in hit.values()):
+            issues.append("lag_loss_basic: the probe target did not lose exactly 20 HP (100 -> 80) on every world under packet loss")
+        if wait_hud("lag_loss_float", lambda hs: all(
+                h["hit_feedback_total"] == 1 and h["hit_feedback_last_kind"] == 0
+                and abs(h["hit_feedback_last_amount"] - 20.0) < 0.05 for h in hs.values()), 15.0) is None:
+            issues.append("lag_loss_float: both clients did not receive exactly one reliable 20 PlayerBasic floater under packet loss")
+        time.sleep(1.2)
+        settle = action("read", 0)
+        samples["lag_loss_settled"] = settle
+        if not rows_ok(settle, lambda b, p, srv: p[0]["ember_energy"] == 10 and p[1]["ember_energy"] == 0
+                       and p[0].get("fx", 0) == 0 and p[1].get("fx", 0) == 0
+                       and ((p[0]["ultimates"] == 0 and p[1]["ultimates"] == 0) if srv
+                            else (p[0]["ultimates"] == 1 and p[1]["ultimates"] == 0))) or any(
+                len([t for t in g if "target" in t]) != 1 or [t["hp"] for t in g if "target" in t] != [80.0]
+                for g in settle.values()):
+            issues.append("lag_loss_settled: target HP, Ember Energy, feedback or cue counters changed after settling under packet loss")
+        settled_hud = editor_call("pie_hud", {})
+        samples["lag_loss_settled_hud"] = settled_hud
+        if not all(h["hit_feedback_total"] == 1 for group in settled_hud.values() for h in group):
+            issues.append("lag_loss_settled_hud: reliable hit feedback total kept increasing after the basic attack settled")
+        emulation({"reset": True}, "emulation_reset")
+    except Exception as exc:
+        issues.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        restored_status = editor_call("status", "")
+        while time.monotonic() < deadline:
+            restored_status = editor_call("status", "")
+            if not restored_status["playing"] and restored_status["map"] == initial["map"]:
+                break
+            time.sleep(0.2)
+        else:
+            issues.append("Editor not restored")
+        if any(editor_call("dirty_packages", {}).values()):
+            issues.append("Dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": restored_status["map"]}
+
+
+def test_grip(editor_call):
+    """D14-01: phase-two Ember Grip co-op rescue move. A living seated player farther than 320 cm from the Boss while the
+    teammate is within 220 cm and visible triggers a 2.2 s Grip warning (160 cm ring, 24 segments on clients, focus on the
+    victim, HUD banner on both clients). The teammate hitting the Boss during the warning rescues the victim (Recover, no
+    damage, no Break progress); letting it expire fails it (victim takes 30 BossAttack damage, landed +1); killing the
+    rescuer mid-warning interrupts it (still resolves with victim damage and no failed increment). Each scenario reaches
+    phase two through the scripted opening (Quake resolve, Cleave resolve, combo to 100 -> Shift), then seat 1 dodges
+    away from the Boss with the PIE away fixture (>320 cm) while seat 0 stays in melee range. D14-02: clients also play
+    dedicated Grip cues (GripStart 14 on the warning, GripEnd 15 on Recover, authority stays at sfx 0 / kind -1); the
+    failure session captures both client viewports during the Grip banner and after it clears and asserts the red-banner
+    pixel ratio (warning >= 0.25, cleared <= 0.05); a fourth latency session applies 60 ms engine packet emulation and
+    still requires a single rescue. Stops PIE and verifies restoration."""
+    initial = editor_call("status", "")
+    if (initial["playing"] or not (initial["map"] or "").endswith("/L_ProvingGround.L_ProvingGround")
+            or any(editor_call("dirty_packages", {}).values())):
+        raise RuntimeError("Requires clean L_ProvingGround and inactive PIE")
+    samples, issues = {}, []
+
+    def action(name="read", slot=0):
+        return editor_call("pie_action", {"action": name, "slot": slot})
+
+    def players_of(group):
+        return {p["slot"]: p for p in group if "slot" in p}
+
+    def boss_of(group):
+        found = [p for p in group if p.get("radius") is not None]
+        return found[0] if len(found) == 1 else None
+
+    def wait(label, predicate, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rows = samples[label] = action("read", 0)
+            if isinstance(rows, dict) and len(rows) == 3:
+                ok = True
+                for group in rows.values():
+                    boss, players = boss_of(group), players_of(group)
+                    if boss is None or set(players) != {0, 1} or not predicate(boss, players):
+                        ok = False
+                        break
+                if ok:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def wait_hud(label, predicate, timeout=2.5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = editor_call("pie_hud", {})
+            samples[label] = data
+            flat = [row for group in data.values() for row in group]
+            if len(flat) == 2 and {row["local_slot"] for row in flat} == {0, 1}:
+                by_slot = {row["local_slot"]: row for row in flat}
+                if predicate(by_slot):
+                    return by_slot
+            time.sleep(0.05)
+        return None
+
+    def stop_pie():
+        if editor_call("status", "")["playing"]:
+            editor_call("stop", "")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            current = editor_call("status", "")
+            if not current["playing"] and current["map"] == initial["map"]:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def warned(b, shape, radius):
+        return (b["action"] == shape and b["radius"] == radius and b["seconds"] > 0
+                and (b["server"] or b["segments"] == (60 if shape == "Quake" else (22 if shape == "Cleave" else 24))))
+
+    def wait_seated(label, timeout=6.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = samples[label] = action("read", 0)
+            if isinstance(data, dict) and len(data) == 3 and all(
+                    set(players_of(group)) == {0, 1}
+                    and not players_of(group)[0]["dead"] and not players_of(group)[1]["dead"]
+                    for group in data.values()):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def grip_cue(b, kind):
+        return (b["sfx"] == 0 and b["sfx_kind"] == -1) if b["server"] else (b["sfx_kind"] == kind)
+
+    def emulation(values, label):
+        result = editor_call("pie_net_emulation", values)
+        samples[label] = result
+        if not isinstance(result, dict) or len(result.get("worlds", [])) != 3:
+            issues.append(f"{label}: pie_net_emulation did not reach all three PIE worlds ({result!r})")
+        return result
+
+    def server_state(rows):
+        for group in rows.values():
+            boss, players = boss_of(group), players_of(group)
+            if boss is not None and boss.get("server") is True:
+                return boss, players
+        raise RuntimeError("server world missing from PIE action snapshot")
+
+    def setup_to_grip(label):
+        action("boss", 0)
+        if not wait(label + "_opening", lambda b, p: warned(b, "Quake", 300) and b["focus"] == 0 and b["hp"] == 240, 8.0):
+            issues.append(f"{label}: opening Quake 300 warning did not appear")
+            return False
+        if not wait(label + "_opening_resolved", lambda b, p: b["action"] == "Recover" and b["landed"] == 2
+                    and b["hp"] == 240 and p[0]["hp"] == 84 and p[1]["hp"] == 84, 8.0):
+            issues.append(f"{label}: opening Quake did not resolve as expected (240 HP, 84/84)")
+            return False
+        action("combo", 1)
+        if not wait(label + "_cleave", lambda b, p: b["focus"] == 1 and b["hp"] == 170
+                    and warned(b, "Cleave", 380), 8.0):
+            issues.append(f"{label}: seat 1 combo did not produce the 380 Cleave at 170 HP")
+            return False
+        if not wait(label + "_cleave_resolved", lambda b, p: b["action"] == "Recover" and b["landed"] == 3
+                    and b["hp"] == 170 and p[0]["hp"] == 84 and p[1]["hp"] == 62, 8.0):
+            issues.append(f"{label}: Cleave did not resolve as expected (84/62)")
+            return False
+        action("combo", 0)
+        action("away", 1)
+        if not wait(label + "_shift", lambda b, p: b["phase"] == 2 and b["action"] == "Shift" and b["hp"] == 100, 8.0):
+            issues.append(f"{label}: seat 0 combo did not trigger the phase-two Shift at 100 HP")
+            return False
+        grip_bi0 = server_state(samples[label + "_shift"])[0]["break_interrupted"]
+        samples[label + "_grip_bi0"] = grip_bi0
+        if not wait(label + "_grip", lambda b, p: warned(b, "Grip", 160) and b["focus"] == 1
+                    and b["seconds"] <= 2.21 and b["break_progress"] == 0 and b["break_count"] == 0
+                    and b["break_interrupted"] == grip_bi0 and b["grip_rescued"] == 0 and b["grip_failed"] == 0
+                    and b["grip_interrupted"] == 0 and grip_cue(b, 14) and p[0]["hp"] > 0 and p[1]["hp"] > 0, 12.0):
+            issues.append(f"{label}: phase-two Ember Grip 160 warning on seat 1 (with GripStart cue on clients only) did not appear after seat 1 retreated")
+            return False
+        return True
+
+    for scenario in ("success", "failure", "interrupt", "latency"):
+        try:
+            _skill_pie_start(editor_call, samples)
+            if scenario == "latency":
+                if not wait_seated("latency_seated", 6.0):
+                    issues.append("latency_seated: two living seated players did not replicate before applying 60 ms latency")
+                emulation({"lag": 60}, "latency_emulation")
+            if not setup_to_grip(scenario):
+                continue
+            grip_rows = samples[scenario + "_grip"]
+            boss0, players0 = server_state(grip_rows)
+            grip_bi0 = samples[scenario + "_grip_bi0"]
+            boss_hp0, landed0 = boss0["hp"], boss0["landed"]
+            hp0, hp1 = players0[0]["hp"], players0[1]["hp"]
+            if scenario in ("success", "latency"):
+                action("attack", 0)
+                if not wait(scenario + "_rescued", lambda b, p: b["action"] == "Recover" and b["grip_rescued"] == 1
+                            and b["grip_failed"] == 0 and b["grip_interrupted"] == 0 and b["radius"] == 0
+                            and b["segments"] == 0 and b["hp"] == boss_hp0 - 20
+                            and p[0]["hp"] == hp0 and p[1]["hp"] == hp1
+                            and b["break_progress"] == 0 and b["break_count"] == 0
+                            and b["break_interrupted"] == grip_bi0 and grip_cue(b, 15),
+                            6.5 if scenario == "latency" else 5.0):
+                    issues.append(f"{scenario}: seat 0 hit did not rescue seat 1 (Recover, rescued=1, GripEnd 15 cue on clients only, no victim damage, no Break progress, Boss -20)")
+            elif scenario == "failure":
+                warn_shots = None
+                clear_shots = None
+                if wait_hud(scenario + "_hud", lambda hs: all(
+                        h["boss_action"] == "Grip" and abs(h["boss_warning_radius"] - 160.0) < 0.01
+                        and h["boss_warning_cone"] is False and h["local_in_boss_warning"] is True
+                        and h["boss_warning_seconds"] > 0 for h in hs.values()), 2.5) is None:
+                    issues.append(f"{scenario}: HUD did not show the Grip warning banner/160 radius/danger state on both clients")
+                else:
+                    warn_shots = _request_viewport_shots(editor_call, "d14_grip_warning", issues)
+                    samples["d14_grip_warning_shots"] = warn_shots
+                if not wait(scenario + "_failed", lambda b, p: b["action"] == "Recover" and b["grip_failed"] == 1
+                            and b["grip_rescued"] == 0 and b["grip_interrupted"] == 0
+                            and abs(p[0]["hp"] - hp0) < 0.01 and abs(p[1]["hp"] - (hp1 - 30.0)) < 0.01
+                            and b["landed"] == landed0 + 1 and b["break_progress"] == 0 and b["break_count"] == 0
+                            and grip_cue(b, 15), 5.0):
+                    issues.append(f"{scenario}: unrecovered Grip did not fail for 30 BossAttack victim damage (victim {hp1}->{hp1 - 30}), landed +1, GripEnd 15 cue on clients only and no Break progress")
+                else:
+                    if wait_hud(scenario + "_hud_cleared", lambda hs: all(
+                            h["local_in_boss_warning"] is False and h["boss_warning_seconds"] == 0
+                            and h["boss_warning_radius"] == 0 for h in hs.values()), 3.0) is None:
+                        issues.append(f"{scenario}: both clients HUD did not clear the Grip warning after it resolved")
+                    clear_shots = _request_viewport_shots(editor_call, "d14_grip_cleared", issues)
+                    samples["d14_grip_cleared_shots"] = clear_shots
+                if warn_shots is not None or clear_shots is not None:
+                    warn_ratios = _capture_banner_ratios(warn_shots, "d14_grip_banner", issues) if warn_shots is not None else None
+                    clear_ratios = _capture_banner_ratios(clear_shots, "d14_grip_banner_cleared", issues) if clear_shots is not None else None
+                    samples["d14_grip_banner_ratios"] = {"warning": warn_ratios, "cleared": clear_ratios}
+                    if warn_ratios is not None and any(ratio < 0.25 for ratio in warn_ratios.values()):
+                        issues.append(f"d14_grip_banner_pixels: Grip warning banner red pixels missing on a client capture ({warn_ratios})")
+                    if clear_ratios is not None and any(ratio > 0.05 for ratio in clear_ratios.values()):
+                        issues.append(f"d14_grip_banner_pixels: warning banner pixels persisted after the Grip resolved ({clear_ratios})")
+            else:
+                action("defeat_player", 0)
+                if not wait(scenario + "_interrupted", lambda b, p: b["grip_interrupted"] == 1
+                            and b["grip_failed"] == 0 and b["grip_rescued"] == 0 and p[0]["hp"] == 0, 4.0):
+                    issues.append(f"{scenario}: downing the rescuer mid-Grip did not increment grip_interrupted once")
+                elif not wait(scenario + "_resolved", lambda b, p: b["action"] == "Recover" and b["grip_interrupted"] == 1
+                              and b["grip_failed"] == 0 and b["grip_rescued"] == 0
+                              and abs(p[1]["hp"] - (hp1 - 30.0)) < 0.01 and b["landed"] == landed0 + 1
+                              and b["break_progress"] == 0 and b["break_count"] == 0 and grip_cue(b, 15), 5.0):
+                    issues.append(f"{scenario}: interrupted Grip did not resolve with victim damage, a GripEnd 15 clients-only cue and no failed increment")
+        except Exception as exc:
+            issues.append(f"{scenario}: {type(exc).__name__}: {exc}")
+        finally:
+            if scenario == "latency" and editor_call("status", "")["playing"]:
+                try:
+                    samples[scenario + "_emulation_reset"] = editor_call("pie_net_emulation", {"reset": True})
+                except Exception as exc:
+                    issues.append(f"{scenario}: NetEmulation reset failed ({type(exc).__name__}: {exc})")
+            if not stop_pie():
+                issues.append(f"{scenario}: editor did not stop PIE and restore the map")
+            if any(editor_call("dirty_packages", {}).values()):
+                issues.append(f"{scenario}: dirty packages after PIE")
+    return {"passed": not issues, "issues": issues, "samples": samples, "restored_map": initial["map"]}

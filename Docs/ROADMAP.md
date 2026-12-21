@@ -18,7 +18,7 @@
 | D08 | 作品展示 | 可复现的运行说明、演示录像和技术复盘能对应到实现与测试 |
 
 <a id="d09-d15"></a>
-## D09–D15 路线（D09 已发布，D10 已启动，D11 表现/音效/预警与 D12 技能体系及验收补强已落地，其余待确认）
+## D09–D15 路线（D09 已发布，D10 已启动，D11 表现/音效/预警、D12 技能体系及验收补强与 D14-01/D14-02 新招式、专属音效与验收已落地，其余待确认）
 
 基线为 `v0.1.0`；`v0.2.0` 已交付 D09 双人完整对局。D01–D08 保留原编号，采集问题作为 D08 子任务处理，见[审查与任务清单](REVIEW-v0.1.0.md)。以下顺序供排期，实际接手和占用以 [STATUS.md](STATUS.md) 为准。
 
@@ -49,6 +49,14 @@
 D09-00 的已确认规则、同帧结算优先级、特殊胜利结局「余烬同归」、状态机、接口边界与验收矩阵见 [D09-00-RULES.md](D09-00-RULES.md)。
 
 ## 决策记录
+
+- 2026-12-21 v0.3.2 发布（按用户“推送一版把”）：将 v0.3.1（d3341b6）之后完成的 D11-05/D12-12（Boss 预警横幅像素级校验、PIE 引擎延迟/丢包弱网验收、登录宽限护幕时序稳健化）、D14-01（二阶段 Boss 新招式「余烬缚锁 / Ember Grip」与双人解救协作，`pie_test_grip`）与 D14-02（Grip 专属客户端音效、failure 横幅像素校验、60 ms 延迟下 Grip 解救验收；AshenMCP beta.41 / 247 个工具）连同文档合并提交并推送 `origin/main`，同时创建并推送注解标签 `v0.3.2`。方向与核心类职责未变；D13 场景待用户，独立 DS/打包/弱网继续暂停。验证范围与未覆盖项见 [STATUS.md](STATUS.md) 最新交接。
+
+- 2026-12-21 D14-02 Ember Grip 专属音效、横幅像素级校验与 60 ms 延迟验收落地（承接 D14-01 限制项）：新增客户端专属音效 `EAshenRelaySfxKind::GripStart=14`/`GripEnd=15`（`AshenRelaySfx.h/.cpp`，`OnRep_Action` 在客户端把 `Grip` 映射为 `GripStart`、`Grip` 后 `Recover` 映射为 `GripEnd`，权威世界不播放并保持 `sfx=0`/`sfx_kind=-1`；`Quake`/`Cleave` 映射不变）。`pie_test_grip` 扩展为 `success`/`failure`/`interrupt`/`latency` 四场景：各场景断言 Grip 预警客户端 `sfx_kind=14`、解析后 `sfx_kind=15` 与权威 0/-1；`failure` 在预警与 HUD 清除后分别抓两端客户端视口 PNG（`d14_grip_warning`/`d14_grip_cleared`），以 `_warning_banner_ratio` 校验顶部红底横幅像素占比（预警 ≥0.25、清除 ≤0.05）；`latency` 在开局后经 `pie_net_emulation` 对三 PIE 世界施加 `NetEmulation.PktLag 60`，验证完整开场至 Grip 预警后由 0 号普攻单次解救（Boss 100→80、客户端 `sfx 6→7` 且 `sfx_kind=15`），结束 `NetEmulation.Off` 复位；清除截图前先等两端 HUD 快照清除，破防中断计数改用 Shift 时服务端值作基线只校验 Grip 期间不新增。理由：补足 D14-01 未覆盖的 Grip 专属音效、像素级横幅与延迟弱网表现。影响：`AshenRelaySfx.h/.cpp`、`AshenRelayEnemy.cpp` 需重建模块并重启编辑器；`diagnostics.py`、`server.py`（beta.41 / 247 工具，数量不变）。实测与未覆盖见 [STATUS.md](STATUS.md) 最新交接；D13 场景待用户，独立 DS/打包/弱网（D10）继续暂停。
+
+- 2026-12-21 D14-01 Boss 新招式「余烬缚锁 / Ember Grip」与双人解救协作落地（按用户“D13我先找一下合适的场景，可以先4，然后再2”：先做第 4 项 D11/D12 验收加固，再做第 2 项 D14；D13 场景待用户，D10 仍暂停）：为二阶段（`Shift` 后）Boss 增加协作向新招式。Boss 在冷却就绪时，若恰有一名入座存活玩家距 Boss >320 cm 而另一名在 220 cm 内且可见，则施放 2.2 s 的 `Grip` 预警（`ERelayEnemyAction::Grip`，焦点锁定落单受害者）：160 cm、24 段圆环跟随受害者（客户端每移动 >30 cm 重建），两端 HUD 显示专用横幅 `GRIP WARNING  x.xxs   TEAMMATE HIT THE BOSS TO FREE`（`boss_action=Grip`、`boss_warning_radius=160`、`local_in_boss_warning=true`）。应对办法为双人协作：预警期间由**队友**（非受害者）对 Boss 造成任意伤害即解救成功（立即 `Recover`、受害者无伤、`GripRescuedCount+1`，且不进入破防计数）；无人解救超时则失败（`GripFailedCount+1`、受害者受 30 `BossAttack` 伤害）；预警期间受害者或解救者死亡/失去 Pawn 则中断（`GripInterruptedCount+1`，仍对存活受害者结算 30 伤害且不增失败）。原 `Quake`/`Cleave` 协同破防仅在两种预警期间生效、Grip 不计入破防进度，旧破防机制保持不变。理由：D14 要求新招式有可读预警与应对办法，并验证配合成功、失败、中断与旧破防回归；该招式鼓励双人保持协作并在落单时由队友解救。影响：`AAshenRelayEnemy`/`AAshenRelayBoss`/`AAshenRelayHUD`/`AAshenRelayCharacter` C++ 需重建模块；`pie_action` 新增 PIE 夹具 `away`（服务端权威远离闪避）与 Boss 行 `grip_rescued`/`grip_failed`/`grip_interrupted`；AshenMCP beta.40（新增 `pie_test_grip`，共 247 工具）。实测与未覆盖项见 [STATUS.md](STATUS.md) 最新交接；独立 DS/打包/弱网继续暂停。
+
+- 2026-12-21 D11-05/D12-12 D11/D12 验收加固落地（按用户“可以先4，然后再2”先做第 4 项）：不改核心玩法与服务器权威归属，只加固自动化验收与测试稳健性。① `pie_net_emulation`（PIE 世界经引擎 `NetEmulation.PktLag/PktLoss/Off` 控制网络驱动）与 `pie_test_lag`：60 ms 延迟下 Ember Requiem 只结算/扣费/护幕一次、客户端 cue 恰 1 次且 0.35 s 特效清 0；120 ms 延迟 + 5% 丢包下探针靶普攻伤害 20、+10 能量与可靠飘字各恰 1 次且稳定后无重复或残留。② `pie_test_feedback` 增加 Boss 预警横幅像素级校验（预警与清除瞬间抓两端客户端视口 PNG，用 `zlib` 解码顶部红底像素占比，预警 ≥0.25、清除 ≤0.05）。③ `pie_test_login` 的 4 s 护幕保留断言改为按 Ember Mend 后经过时间容错。影响：仅编辑器 Python 与 MCP 工具改动（`init_unreal.py` 白名单、`ashen_editor.py`/`ashen_commands.py` 新增 `pie_net_emulation`，`diagnostics.py`/`server.py` 新增 `pie_test_lag`，AshenMCP beta.39 / 246 工具）。实测与未覆盖见 [STATUS.md](STATUS.md) 最新交接。
 
 - 2026-12-21 v0.3.1 发布（按用户“推送一版”）：将 v0.3.0（bebe665）之后完成的 D11-03/D11-04/D12-11（攻击/受击/技能音效、本地镜头震动、Boss 预警横幅及终极技边界与登录宽限保留验收，AshenMCP beta.38 / 244 个工具）连同文档合并提交并推送 `origin/main`，同时创建并推送注解标签 `v0.3.1`。方向与核心类职责未变；独立 DS/打包/弱网继续暂停。验证范围与未覆盖项见 [STATUS.md](STATUS.md) 最新交接。
 

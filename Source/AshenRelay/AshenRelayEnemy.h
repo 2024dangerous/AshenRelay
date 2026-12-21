@@ -12,7 +12,7 @@ class UAnimSequence;
 UENUM()
 enum class ERelayEnemyAction : uint8
 {
-	Idle, Chase, Jab, Heavy, Recover, Stagger, Dead, Quake, Cleave, Shift, Broken
+	Idle, Chase, Jab, Heavy, Recover, Stagger, Dead, Quake, Cleave, Shift, Broken, Grip
 };
 
 /** Arena melee enemy. Only authority advances the combat state machine. */

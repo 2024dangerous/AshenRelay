@@ -22,6 +22,15 @@ namespace
 	constexpr float BreakDuration = 3.f;
 	constexpr float BreakCooldown = 4.f;
 	constexpr float BrokenDamageMultiplier = 1.5f;
+	// D14-01 Ember Grip (phase two): a straggler farther than GripVictimDistance from the Boss is snared for GripWindup
+	// seconds; the teammate near the Boss must damage the Boss to free the victim, otherwise the victim takes GripDamage.
+	constexpr float GripWindup = 2.2f;
+	constexpr float GripRadius = 160.f;
+	constexpr float GripVictimDistance = 320.f;
+	constexpr float GripRescuerRange = 220.f;
+	constexpr float GripDamage = 30.f;
+	constexpr float GripCooldown = 6.f;
+	constexpr int32 GripSegments = 24;
 	float Windup(bool Enraged) { return Enraged ? 1.35f : 1.9f; }
 }
 
@@ -33,6 +42,7 @@ AAshenRelayBoss::AAshenRelayBoss()
 	Clips.Add(ERelayEnemyAction::Cleave, Clips.FindRef(ERelayEnemyAction::Jab));
 	Clips.Add(ERelayEnemyAction::Shift, Clips.FindRef(ERelayEnemyAction::Stagger));
 	Clips.Add(ERelayEnemyAction::Broken, Clips.FindRef(ERelayEnemyAction::Stagger));
+	Clips.Add(ERelayEnemyAction::Grip, Clips.FindRef(ERelayEnemyAction::Heavy));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Segment(TEXT("/Engine/BasicShapes/Cube"));
 	Outline = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("Boundary"));
 	Pulse = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("Countdown"));
@@ -74,6 +84,9 @@ void AAshenRelayBoss::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutL
 	DOREPLIFETIME(AAshenRelayBoss, BreakCount);
 	DOREPLIFETIME(AAshenRelayBoss, BreakInterruptedCount);
 	DOREPLIFETIME(AAshenRelayBoss, BrokenUntil);
+	DOREPLIFETIME(AAshenRelayBoss, GripRescuedCount);
+	DOREPLIFETIME(AAshenRelayBoss, GripFailedCount);
+	DOREPLIFETIME(AAshenRelayBoss, GripInterruptedCount);
 }
 
 float AAshenRelayBoss::FThreat::Remaining(double Now) const
@@ -179,6 +192,25 @@ void AAshenRelayBoss::RecordThreat(AActor* Source, float Damage)
 	Entry.Damage = Entry.Remaining(Now) + Damage;
 	Entry.Updated = Now;
 
+	// D14-01 Ember Grip: only the teammate (not the snared victim) striking the Boss during the warning frees the victim.
+	if (Action == ERelayEnemyAction::Grip && !bGripRescued && !bGripInterrupted && Now < StateEnd)
+	{
+		AAshenRelayCharacter* Victim = FocusPawn.Get();
+		const auto* VictimState = IsValid(Victim) ? Victim->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+		if (Attacker != Victim && VictimState && !VictimState->IsDead() && VictimState->GetPawn() == Victim)
+		{
+			bGripRescued = true;
+			++GripRescuedCount;
+			Enter(ERelayEnemyAction::Recover, bEnraged ? 1.2f : 1.8f);
+			NextScan = 0;
+			NextGripAllowed = FMath::Max(NextGripAllowed, Now + GripCooldown);
+			ForceNetUpdate();
+			UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayBoss][Grip][Rescued] World=%s Boss=%s Victim=%s Rescuer=%s Rescued=%d"),
+				*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(Victim), *GetNameSafe(Attacker), GripRescuedCount);
+			return;
+		}
+	}
+
 	// Co-op break: only during an active attack warning, one contribution per distinct player.
 	if ((Action == ERelayEnemyAction::Quake || Action == ERelayEnemyAction::Cleave) && Now >= NextBreakAllowed)
 	{
@@ -218,6 +250,10 @@ void AAshenRelayBoss::OnHealthChanged(const FOnAttributeChangeData& Change)
 		BrokenUntil = 0;
 		bEnraged = true;
 		bNextCleave = false;
+		// D14-01: Ember Grip becomes available as soon as the phase-two Shift finishes.
+		bGripRescued = false;
+		bGripInterrupted = false;
+		NextGripAllowed = GetWorld()->GetTimeSeconds();
 		NextScan = 0;
 		Enter(ERelayEnemyAction::Shift, 1.2);
 	}
@@ -227,6 +263,7 @@ float AAshenRelayBoss::GetWarningRadius() const
 {
 	if (Action == ERelayEnemyAction::Quake) return bEnraged ? 380.f : 300.f;
 	if (Action == ERelayEnemyAction::Cleave) return bEnraged ? 460.f : 380.f;
+	if (Action == ERelayEnemyAction::Grip) return GripRadius;
 	return 0;
 }
 
@@ -245,6 +282,11 @@ bool AAshenRelayBoss::IsLocationInWarning(const FVector& Location) const
 	{
 		return false;
 	}
+	// D14-01: the snare danger is on the victim, but both seats must see the rescue banner.
+	if (Action == ERelayEnemyAction::Grip)
+	{
+		return true;
+	}
 	const FVector Delta = Location - GetActorLocation();
 	if (Delta.SizeSquared2D() > Radius * Radius || FMath::Abs(Delta.Z) > 130.f)
 	{
@@ -258,13 +300,71 @@ bool AAshenRelayBoss::IsLocationInWarning(const FVector& Location) const
 	return true;
 }
 
+bool AAshenRelayBoss::TryStartGrip(double Now)
+{
+	// D14-01 Ember Grip: phase-two co-op rescue move. The Boss snares the isolated player farther than GripVictimDistance
+	// away while the teammate is in melee range and visible; only that teammate's hit on the Boss frees the victim.
+	if (!bEnraged || Now < NextGripAllowed)
+	{
+		return false;
+	}
+	AAshenRelayCharacter* Victim = nullptr;
+	AAshenRelayCharacter* Rescuer = nullptr;
+	for (TActorIterator<AAshenRelayCharacter> It(GetWorld()); It; ++It)
+	{
+		AAshenRelayCharacter* Candidate = *It;
+		if (!IsValid(Candidate) || !Candidate->IsPlayerControlled())
+		{
+			continue;
+		}
+		const auto* State = Candidate->GetPlayerState<AAshenRelayPlayerState>();
+		if (!State || (State->GetPlayerSlot() != 0 && State->GetPlayerSlot() != 1) || State->IsDead()
+			|| State->GetPawn() != Candidate || State->GetHealthValue() <= 0.f)
+		{
+			continue;
+		}
+		if (GetDistanceTo(Candidate) > GripVictimDistance)
+		{
+			if (Victim)
+			{
+				return false;
+			}
+			Victim = Candidate;
+		}
+		else
+		{
+			Rescuer = Candidate;
+		}
+	}
+	if (!Victim || !Rescuer || GetDistanceTo(Rescuer) > GripRescuerRange || !CanSee(Rescuer))
+	{
+		return false;
+	}
+	FocusPawn = Victim;
+	ResetBreakProgress();
+	BrokenUntil = 0;
+	bGripRescued = false;
+	bGripInterrupted = false;
+	LastGripRingCenter = FVector(1.0e9);
+	ImpactTime = Now + GripWindup;
+	NextGripAllowed = Now + GripWindup + GripCooldown;
+	Enter(ERelayEnemyAction::Grip, GripWindup);
+	ForceNetUpdate();
+	UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayBoss][Grip][Start] World=%s Boss=%s Victim=%s VictimDist=%.1f Rescuer=%s RescuerDist=%.1f Duration=%.2f"),
+		*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(Victim), GetDistanceTo(Victim),
+		*GetNameSafe(Rescuer), GetDistanceTo(Rescuer), GripWindup);
+	return true;
+}
+
 bool AAshenRelayBoss::StartSpecial()
 {
 	if (GetDistanceTo(FocusPawn) > 220.f || !CanSee(FocusPawn)) return false;
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (TryStartGrip(Now)) return true;
 	ResetBreakProgress();
 	BrokenUntil = 0;
 	const float Duration = Windup(bEnraged);
-	ImpactTime = GetWorld()->GetTimeSeconds() + Duration;
+	ImpactTime = Now + Duration;
 	Enter(bNextCleave ? ERelayEnemyAction::Cleave : ERelayEnemyAction::Quake, Duration);
 	bNextCleave = !bNextCleave;
 	return true;
@@ -272,6 +372,34 @@ bool AAshenRelayBoss::StartSpecial()
 
 bool AAshenRelayBoss::ResolveSpecial()
 {
+	if (Action == ERelayEnemyAction::Grip)
+	{
+		const double Now = GetWorld()->GetTimeSeconds();
+		const bool bRescued = bGripRescued;
+		const bool bInterrupted = bGripInterrupted;
+		AAshenRelayCharacter* Victim = FocusPawn.Get();
+		ResetBreakProgress();
+		BrokenUntil = 0;
+		Enter(ERelayEnemyAction::Recover, bEnraged ? 1.45 : 2.2);
+		NextScan = 0;
+		NextGripAllowed = FMath::Max(NextGripAllowed, Now + GripCooldown);
+		bGripRescued = false;
+		bGripInterrupted = false;
+		if (!bRescued && !bInterrupted)
+		{
+			++GripFailedCount;
+			UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayBoss][Grip][Failed] World=%s Boss=%s Victim=%s Failed=%d"),
+				*GetPathNameSafe(GetWorld()), *GetNameSafe(this), *GetNameSafe(Victim), GripFailedCount);
+		}
+		const auto* VictimState = IsValid(Victim) ? Victim->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+		if (!bRescued && IsValid(Victim) && VictimState && !VictimState->IsDead() && VictimState->GetPawn() == Victim
+			&& UAshenRelayCombatStatics::ApplyDamage(ASC, Victim->GetAbilitySystemComponent(), GripDamage, EAshenRelayHitFeedbackKind::BossAttack))
+		{
+			++LandedHits;
+		}
+		ForceNetUpdate();
+		return true;
+	}
 	if (Action != ERelayEnemyAction::Quake && Action != ERelayEnemyAction::Cleave) return false;
 	const bool Cone = Action == ERelayEnemyAction::Cleave;
 	const float Radius = GetWarningRadius();
@@ -311,6 +439,28 @@ void AAshenRelayBoss::BuildWarning()
 	Pulse->ClearInstances();
 	const float Radius = GetWarningRadius();
 	if (Radius <= 0) return;
+	if (Action == ERelayEnemyAction::Grip)
+	{
+		// D14-01: the snare ring follows the victim pawn; both clients render 24 segments around the victim's ground position.
+		AAshenRelayCharacter* Victim = IsValid(FocusPawn) ? FocusPawn.Get() : nullptr;
+		const FVector Local = Victim ? GetActorTransform().InverseTransformPosition(Victim->GetActorLocation()) : FVector::ZeroVector;
+		const FVector Center(Local.X, Local.Y, 0.f);
+		LastGripRingCenter = Victim ? Victim->GetActorLocation() : GetActorLocation();
+		const float Step = 360.f / GripSegments;
+		const float Width = Radius * FMath::DegreesToRadians(Step);
+		for (auto* Part : {Outline.Get(), Pulse.Get()})
+		{
+			Part->SetVectorParameterValueOnMaterials(TEXT("Color"), Part == Outline.Get()
+				? FVector(1.0, 0.045, 0.01) : FVector(1.0, 0.58, 0.04));
+			for (int32 i = 0; i < GripSegments; ++i)
+			{
+				const FRotator Rotation(0, (i + 0.5f) * Step, 0);
+				Part->AddInstance(FTransform(Rotation, Center + Rotation.Vector() * Radius,
+					FVector(0.075, Width * 0.0095f, 0.025)));
+			}
+		}
+		return;
+	}
 	const bool Cone = Action == ERelayEnemyAction::Cleave;
 	const float Limit = Cone ? HalfArc : 180.f;
 	const int32 Count = Cone ? 20 : 60;
@@ -354,10 +504,48 @@ void AAshenRelayBoss::Tick(float DeltaSeconds)
 		// Drop contributions from players who died or lost their pawn mid-warning.
 		PruneBreakContributors();
 	}
+	else if (HasAuthority() && Action == ERelayEnemyAction::Grip && !bGripRescued && !bGripInterrupted)
+	{
+		// D14-01: losing the snared victim or the rescuer mid-warning interrupts the rescue attempt (still resolves).
+		AAshenRelayCharacter* Victim = FocusPawn.Get();
+		const auto* VictimState = IsValid(Victim) ? Victim->GetPlayerState<AAshenRelayPlayerState>() : nullptr;
+		const bool bVictimOk = IsValid(Victim) && VictimState && !VictimState->IsDead()
+			&& VictimState->GetPawn() == Victim && VictimState->GetHealthValue() > 0.f;
+		bool bRescuerOk = false;
+		for (TActorIterator<AAshenRelayCharacter> It(GetWorld()); It; ++It)
+		{
+			if (*It == Victim || !It->IsPlayerControlled()) continue;
+			const auto* State = It->GetPlayerState<AAshenRelayPlayerState>();
+			if (State && (State->GetPlayerSlot() == 0 || State->GetPlayerSlot() == 1) && !State->IsDead()
+				&& State->GetPawn() == *It && State->GetHealthValue() > 0.f)
+			{
+				bRescuerOk = true;
+				break;
+			}
+		}
+		if (!bVictimOk || !bRescuerOk)
+		{
+			bGripInterrupted = true;
+			++GripInterruptedCount;
+			UE_LOG(LogAshenRelay, Log, TEXT("[PIE Net][AAshenRelayBoss][Grip][Interrupted] World=%s Boss=%s VictimAlive=%d RescuerAlive=%d Interrupted=%d"),
+				*GetPathNameSafe(GetWorld()), *GetNameSafe(this), bVictimOk ? 1 : 0, bRescuerOk ? 1 : 0, GripInterruptedCount);
+			ForceNetUpdate();
+		}
+	}
 	Super::Tick(DeltaSeconds);
 	if (GetNetMode() != NM_DedicatedServer && GetWarningRadius() > 0)
 	{
-		const float Scale = FMath::Clamp(1.f - GetWarningSeconds() / Windup(bEnraged), 0.05f, 1.f);
-		Pulse->SetRelativeScale3D(FVector(Scale, Scale, 1));
+		if (Action == ERelayEnemyAction::Grip)
+		{
+			if (IsValid(FocusPawn) && FVector::DistSquared(FocusPawn->GetActorLocation(), LastGripRingCenter) > 30.f * 30.f)
+			{
+				BuildWarning();
+			}
+		}
+		else
+		{
+			const float Scale = FMath::Clamp(1.f - GetWarningSeconds() / Windup(bEnraged), 0.05f, 1.f);
+			Pulse->SetRelativeScale3D(FVector(Scale, Scale, 1));
+		}
 	}
 }

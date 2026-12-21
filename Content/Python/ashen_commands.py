@@ -281,9 +281,9 @@ COMMANDS = {
     "level_create": ("Create and open a new map at an unused path. Requires clean editor.", {"path":PATH}),
     "level_open": ("Open an existing map. Requires clean editor.", {"path":PATH}),
     "pie_snapshot": ("Read player IDs, network roles, positions and velocities per PIE world.", {}),
-    "pie_action": ("PIE only. Queue one owning-client action by slot (0-2, probe range; skill casts the seat active skill: slot 0 Ember Nova, slot 1 Cinder Lance; skill2 casts the seat second skill: slot 0 Ember Mend, slot 1 Cinder Flare; ultimate casts the seat R ultimate: slot 0 Ember Requiem, slot 1 Cinder Cataclysm; key_e/key_q/key_r inject the real E/Q/R key through the owning PlayerController input stack), spawn one server fixture (boss/enemy/target, or target_side for a second lateral Lockable probe target beside target), or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include pawn name, max health, stamina, Ember Energy/max, dead, skill/second-skill/ultimate cue casts and the last skill FX kind; D11-03 adds client-only sound cue counters/sfx_kind and local camera shake count/current intensity/shake_peak (peak of the latest shake, for polling after the 0.35 s decay), and enemy/Boss rows add sfx/sfx_kind.",
+    "pie_action": ("PIE only. Queue one owning-client action by slot (0-2, probe range; skill casts the seat active skill: slot 0 Ember Nova, slot 1 Cinder Lance; skill2 casts the seat second skill: slot 0 Ember Mend, slot 1 Cinder Flare; ultimate casts the seat R ultimate: slot 0 Ember Requiem, slot 1 Cinder Cataclysm; key_e/key_q/key_r inject the real E/Q/R key through the owning PlayerController input stack), spawn one server fixture (boss/enemy/target, or target_side for a second lateral Lockable probe target beside target; D14-01 away makes a server-authoritative dodge directly away from the Boss using server positions), or observe cameras and targets; Boss rows also report break progress/counts and Broken seconds; player rows include pawn name, max health, stamina, Ember Energy/max, dead, skill/second-skill/ultimate cue casts and the last skill FX kind; D11-03 adds client-only sound cue counters/sfx_kind and local camera shake count/current intensity/shake_peak (peak of the latest shake, for polling after the 0.35 s decay), and enemy/Boss rows add sfx/sfx_kind.",
                    {"slot":{"type":"integer","minimum":0,"maximum":2},
-                    "action":{"type":"string","enum":["read","move","approach","dodge","lock","cycle","attack","skill","skill2","ultimate","key_e","key_q","key_r","target","target_side","combo","cancel","enemy","defeat_player","boss","boss_cover","retreat"]}}),
+                    "action":{"type":"string","enum":["read","move","approach","dodge","lock","cycle","attack","skill","skill2","ultimate","key_e","key_q","key_r","target","target_side","combo","cancel","enemy","defeat_player","boss","boss_cover","away","retreat"]}}),
     "pie_round_fixture": ("Isolated PIE only: simulate a seat leaving, returning or being replaced without dropping the socket, or inject simultaneous lethal damage to test Last Ember.",
                           {"slot":{"type":"integer","minimum":0,"maximum":31},
                            "scenario":{"type":"string","enum":["leave","return","replace","tie"]}}),
@@ -309,6 +309,7 @@ COMMANDS = {
     "pie_asc_health": ("D01-02 probe: set Health on each server PlayerState in PIE to check attribute replication and RepNotify.", {"health":{"type":"number","minimum":0,"maximum":100000}}),
     "pie_asc_stamina": ("D03/D12-03 probe: set Stamina on each server PlayerState in PIE (or only the seat given by optional slot) and return the resulting combat state.", {"stamina":{"type":"number","minimum":0,"maximum":100000}}),
     "pie_asc_energy": ("D12-09 probe: set Ember Energy on each server PlayerState in PIE (or only the seat given by optional slot) and return the resulting combat state.", {"energy":{"type":"number","minimum":0,"maximum":100000}}),
+    "pie_net_emulation": ("D11-05 dev probe (PIE only): apply engine packet emulation to the active PIE net drivers via NetEmulation.PktLag / NetEmulation.PktLoss (milliseconds / percent), or disable it with reset=true (NetEmulation.Off); returns the PIE worlds targeted. Does not edit assets.", {}),
     "pie_asc_damage": ("D03 probe: apply damage to each server PlayerState in PIE through the GameplayEffect pipeline and return the resulting combat state.", {"amount":{"type":"number","minimum":0.1,"maximum":100000}}),
     "pie_asc_temp_state": ("D03 probe: apply temporary Downed/Stunned/Combo tags and a temporary MaxStamina buff to each server PlayerState in PIE.", {}),
     "pie_test_replication": ("Start a clean in-process 2-client + server PIE test using BP_K2RelayProbe. "
@@ -346,6 +347,12 @@ def spec(name):
     if name in ("pie_asc_stamina", "pie_asc_energy"):
         props["slot"] = {"type":"integer", "minimum":0, "maximum":1,
                          "description":"Set only this seat's server PlayerState instead of every player."}
+    if name == "pie_net_emulation":
+        props["lag"] = {"type":"integer", "minimum":0, "maximum":2000,
+                        "description":"Outgoing packet latency in ms (NetEmulation.PktLag)."}
+        props["loss"] = {"type":"integer", "minimum":0, "maximum":100,
+                         "description":"Packet loss percentage (NetEmulation.PktLoss)."}
+        props["reset"] = {"type":"boolean", "description":"Disable packet emulation (NetEmulation.Off) instead of setting values."}
     if name == "pie_screenshot":
         props["slot"] = {"type":"integer", "minimum":0, "maximum":1,
                          "description":"Capture only the client whose local player has this player slot."}

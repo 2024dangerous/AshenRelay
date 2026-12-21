@@ -112,6 +112,16 @@ bool FAshenRelaySfx::Synthesize(EAshenRelaySfxKind Kind, TArray<int16>& OutSampl
 		AppendTone(OutSamples, 110.f, 42.f, 0.f, 0.36f, 0.6f);
 		AppendNoise(OutSamples, 0.f, 0.2f, 0.3f, 73);
 		break;
+	case EAshenRelaySfxKind::GripStart:
+		AppendTone(OutSamples, 240.f, 560.f, 0.f, 0.18f, 0.45f);
+		AppendTone(OutSamples, 360.f, 820.f, 0.16f, 0.2f, 0.4f);
+		AppendNoise(OutSamples, 0.f, 0.1f, 0.16f, 79);
+		break;
+	case EAshenRelaySfxKind::GripEnd:
+		AppendTone(OutSamples, 340.f, 92.f, 0.f, 0.28f, 0.5f);
+		AppendTone(OutSamples, 170.f, 64.f, 0.06f, 0.24f, 0.32f);
+		AppendNoise(OutSamples, 0.f, 0.14f, 0.18f, 83);
+		break;
 	default:
 		return false;
 	}

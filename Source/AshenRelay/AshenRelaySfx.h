@@ -22,7 +22,9 @@ enum class EAshenRelaySfxKind : uint8
 	EnemyStagger = 10,
 	EnemyDeath = 11,
 	BossWarning = 12,
-	BossImpact = 13
+	BossImpact = 13,
+	GripStart = 14,
+	GripEnd = 15
 };
 
 /**

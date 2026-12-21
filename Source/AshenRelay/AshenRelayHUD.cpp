@@ -350,8 +350,10 @@ void AAshenRelayHUD::DrawWarningBanner(float SizeX) const
 	{
 		return;
 	}
-	const FString Text = FString::Printf(TEXT("%s WARNING  %.2fs   MOVE OUT OR DODGE"),
-		*Snapshot.BossAction.ToUpper(), Snapshot.BossWarningSeconds);
+	const FString Text = Snapshot.BossAction == TEXT("Grip")
+		? FString::Printf(TEXT("GRIP WARNING  %.2fs   TEAMMATE HIT THE BOSS TO FREE"), Snapshot.BossWarningSeconds)
+		: FString::Printf(TEXT("%s WARNING  %.2fs   MOVE OUT OR DODGE"),
+			*Snapshot.BossAction.ToUpper(), Snapshot.BossWarningSeconds);
 	const float W = FMath::Min(SizeX - 40.f, 460.f);
 	const float X = (SizeX - W) * 0.5f;
 	DrawPanel(X, 2.f, W, 22.f, FLinearColor(0.35f, 0.03f, 0.02f, 0.82f));

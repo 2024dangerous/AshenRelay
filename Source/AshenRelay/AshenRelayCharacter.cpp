@@ -1046,6 +1046,22 @@ bool AAshenRelayCharacter::QueuePieAction(FName Action)
 		}
 		return AAshenRelayEnemy::SpawnFacing(this) != nullptr;
 	}
+	if (Action == TEXT("away"))
+	{
+		// D14-01 PIE fixture: authoritative dodge directly away from the Boss using server positions (no client yaw dependency).
+		if (!HasAuthority()) return false;
+		AAshenRelayBoss* Boss = nullptr;
+		for (TActorIterator<AAshenRelayBoss> It(GetWorld()); It; ++It)
+		{
+			Boss = *It;
+			break;
+		}
+		if (!Boss) return false;
+		const FVector Direction = (GetActorLocation() - Boss->GetActorLocation()).GetSafeNormal2D();
+		if (Direction.IsNearlyZero()) return false;
+		ServerDodge(Direction);
+		return true;
+	}
 	if (Action == TEXT("target") || Action == TEXT("target_side"))
 	{
 		if (!HasAuthority())

@@ -238,8 +238,13 @@ void AAshenRelayEnemy::OnRep_Action()
 		case ERelayEnemyAction::Dead: Sfx = EAshenRelaySfxKind::EnemyDeath; break;
 		case ERelayEnemyAction::Quake:
 		case ERelayEnemyAction::Cleave: Sfx = EAshenRelaySfxKind::BossWarning; break;
+		case ERelayEnemyAction::Grip: Sfx = EAshenRelaySfxKind::GripStart; break;
 		case ERelayEnemyAction::Recover:
-			if (PrevAction == ERelayEnemyAction::Quake || PrevAction == ERelayEnemyAction::Cleave)
+			if (PrevAction == ERelayEnemyAction::Grip)
+			{
+				Sfx = EAshenRelaySfxKind::GripEnd;
+			}
+			else if (PrevAction == ERelayEnemyAction::Quake || PrevAction == ERelayEnemyAction::Cleave)
 			{
 				Sfx = EAshenRelaySfxKind::BossImpact;
 			}

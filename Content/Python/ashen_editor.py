@@ -745,6 +745,9 @@ def pie_action(slot, action):
                              "break_progress": optional_call(pawn, "get_boss_break_progress"),
                              "break_count": optional_call(pawn, "get_boss_break_count"),
                              "break_interrupted": optional_call(pawn, "get_boss_break_interrupted_count"),
+                             "grip_rescued": optional_call(pawn, "get_boss_grip_rescued_count"),
+                             "grip_failed": optional_call(pawn, "get_boss_grip_failed_count"),
+                             "grip_interrupted": optional_call(pawn, "get_boss_grip_interrupted_count"),
                              "ember_mark": optional_call(pawn, "is_ember_marked"),
                              "ember_mark_seconds": optional_call(pawn, "get_ember_mark_seconds"),
                              "broken": optional_call(pawn, "is_boss_broken"),
@@ -793,7 +796,7 @@ def pie_action(slot, action):
                 camera = pawn.get_component_by_class(unreal.CameraComponent)
                 row.update(control=pawn.get_control_rotation().yaw, camera=camera.get_world_rotation().yaw)
             rows.append(row)
-            if row["slot"] == slot and (authority if action in ("target", "target_side", "enemy", "defeat_player", "boss", "boss_cover") else local and not authority):
+            if row["slot"] == slot and (authority if action in ("target", "target_side", "enemy", "defeat_player", "boss", "boss_cover", "away") else local and not authority):
                 owners.append(pawn)
         worlds[world.get_path_name()] = rows
     if action == "defeat_player":
@@ -1057,6 +1060,30 @@ def capture_exit_test(action):
     return result
 
 
+def net_emulation(lag=None, loss=None, reset=False):
+    """D11-05: apply engine packet emulation (NetEmulation.PktLag/PktLoss) or turn it off on the active PIE net drivers."""
+    worlds = unreal.EditorLevelLibrary.get_pie_worlds(True)
+    if not worlds:
+        raise RuntimeError("No active PIE worlds for network emulation")
+    commands = []
+    if reset:
+        commands.append("NetEmulation.Off")
+    else:
+        if lag is not None:
+            commands.append("NetEmulation.PktLag %d" % int(lag))
+        if loss is not None:
+            commands.append("NetEmulation.PktLoss %d" % int(loss))
+        if not commands:
+            raise RuntimeError("Provide lag, loss or reset")
+    results = []
+    for world in worlds:
+        for command in commands:
+            unreal.SystemLibrary.execute_console_command(world, command)
+        results.append({"world": world.get_path_name(),
+                        "server": unreal.GameplayStatics.get_game_mode(world) is not None})
+    return {"commands": commands, "worlds": results}
+
+
 def execute(name, args):
     ashen_commands.validate(name, args)
     if name == "pie_action":
@@ -1099,6 +1126,8 @@ def execute(name, args):
         return set_probe_stamina(float(args["stamina"]), args.get("slot"))
     if name == "pie_asc_energy":
         return set_probe_energy(float(args["energy"]), args.get("slot"))
+    if name == "pie_net_emulation":
+        return net_emulation(args.get("lag"), args.get("loss"), bool(args.get("reset", False)))
     if name == "pie_asc_damage":
         return apply_probe_damage(float(args["amount"]))
     if name == "pie_asc_temp_state":
